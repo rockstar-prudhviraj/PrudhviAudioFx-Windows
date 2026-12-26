@@ -108,6 +108,7 @@ class OmniFxState:
     loop_track: bool = True
     capture_device_name: str = ""
     output_device_name: str = ""
+    auto_route_all_apps: bool = True
 
     def apply_preset(self, preset: OmniPreset) -> OmniFxState:
         return replace(
@@ -149,6 +150,7 @@ class OmniFxState:
             loop_track=bool(self.loop_track),
             capture_device_name=str(self.capture_device_name or ""),
             output_device_name=str(self.output_device_name or ""),
+            auto_route_all_apps=bool(self.auto_route_all_apps),
         )
 
 

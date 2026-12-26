@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(1, 1, 0, 0),
-    prodvers=(1, 1, 0, 0),
+    filevers=(1, 2, 0, 0),
+    prodvers=(1, 2, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,13 +17,13 @@ VSVersionInfo(
           '040904B0',
           [
             StringStruct('CompanyName', 'Prudhviraj'),
-            StringStruct('FileDescription', 'PrudhviAudioFx - Windows System Audio FX & Slowed + Reverb Studio'),
-            StringStruct('FileVersion', '1.1.0.0'),
+            StringStruct('FileDescription', 'PrudhviAudioFx - Windows All-Apps System Audio FX & Slowed + Reverb Studio'),
+            StringStruct('FileVersion', '1.2.0.0'),
             StringStruct('InternalName', 'PrudhviAudioFx'),
             StringStruct('LegalCopyright', 'Copyright (c) Prudhviraj'),
-            StringStruct('OriginalFilename', 'PrudhviAudioFx-Windows-v1.1.exe'),
+            StringStruct('OriginalFilename', 'PrudhviAudioFx-Windows-v1.2.exe'),
             StringStruct('ProductName', 'PrudhviAudioFx Windows Edition'),
-            StringStruct('ProductVersion', '1.1.0.0'),
+            StringStruct('ProductVersion', '1.2.0.0'),
           ]
         )
       ]

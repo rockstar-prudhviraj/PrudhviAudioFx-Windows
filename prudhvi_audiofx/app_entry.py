@@ -13,6 +13,7 @@ from . import APP_EDITION, APP_NAME, APP_VERSION
 from .assets import load_qt_icon
 from .preferences import setup_logging
 from .studio_window import StudioWindow
+from .windows_routing import restore_default_output
 
 _IPC_NAME = "PrudhviAudioFx-SingleInstance"
 _logger = logging.getLogger("PrudhviAudioFx")
@@ -25,6 +26,10 @@ def _install_exception_hooks() -> None:
         if issubclass(exc_type, KeyboardInterrupt):
             prev_excepthook(exc_type, exc_value, exc_tb)
             return
+        try:
+            restore_default_output()
+        except Exception:
+            pass
         _logger.critical("Unhandled exception", exc_info=(exc_type, exc_value, exc_tb))
         prev_excepthook(exc_type, exc_value, exc_tb)
 
@@ -121,6 +126,12 @@ def main() -> int:
     if _notify_existing_instance(audio_arg):
         _logger.info("Forwarded launch request to existing instance and exited.")
         return 0
+
+    # If a previous run terminated unexpectedly (e.g. power cut) while auto-routing all apps,
+    # restore the user's real speakers/headphones immediately.
+    restored = restore_default_output()
+    if restored:
+        _logger.info("Recovered orphaned Windows default output back to '%s'", restored)
 
     win = StudioWindow()
     server = _start_single_instance_server(win)

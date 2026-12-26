@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 from PySide6.QtCore import QCoreApplication
 
-from prudhvi_audiofx.audio_engine import AudioEngine, _normalize_device_name
+from prudhvi_audiofx.audio_engine import AudioDeviceInfo, AudioEngine, _normalize_device_name
 from prudhvi_audiofx.dsp_bridge import RealTimeDsp
 from prudhvi_audiofx.models import (
     OMNI_PRESETS,
@@ -23,6 +23,11 @@ from prudhvi_audiofx.models import (
     default_state,
 )
 from prudhvi_audiofx.preferences import _safe_bool, load_state, save_state
+from prudhvi_audiofx.windows_routing import (
+    is_virtual_audio_device,
+    pick_best_all_apps_pair,
+    virtual_device_score,
+)
 
 
 class TestModelsAndPreferences(unittest.TestCase):
@@ -428,6 +433,66 @@ class TestEngineHardening(unittest.TestCase):
             engine.shutdown()
         finally:
             engine.shutdown()
+
+    def test_virtual_device_ranking_and_best_pair(self):
+        self.assertFalse(is_virtual_audio_device("Speakers (Realtek(R) Audio)"))
+        self.assertFalse(is_virtual_audio_device("Headphones (Sony WH-1000XM5)"))
+        self.assertTrue(is_virtual_audio_device("CABLE Input (VB-Audio Virtual Cable) [Loopback]"))
+        self.assertTrue(is_virtual_audio_device("Speakers (Steam Streaming Speakers) [Loopback]"))
+        self.assertTrue(is_virtual_audio_device("Speakers (Voice Changer Virtual Audio Device (WDM)) [Loopback]"))
+        self.assertGreater(
+            virtual_device_score("CABLE Input (VB-Audio Virtual Cable)"),
+            virtual_device_score("Speakers (Steam Streaming Speakers)"),
+        )
+        # Microphone virtual endpoints must not beat dedicated speaker virtual sinks
+        self.assertGreater(
+            virtual_device_score("Speakers (Steam Streaming Speakers)"),
+            virtual_device_score("Speakers (Steam Streaming Microphone)"),
+        )
+
+        lbs = [
+            AudioDeviceInfo(0, "Speakers (Realtek(R) Audio) [Loopback]", 48000, 2, True, True, False),
+            AudioDeviceInfo(1, "Speakers (Steam Streaming Speakers) [Loopback]", 48000, 2, True, False, True),
+            AudioDeviceInfo(2, "CABLE Input (VB-Audio Virtual Cable) [Loopback]", 48000, 2, True, False, True),
+        ]
+        outs = [
+            AudioDeviceInfo(10, "Speakers (Realtek(R) Audio)", 48000, 2, False, True, False),
+            AudioDeviceInfo(11, "CABLE Input (VB-Audio Virtual Cable)", 48000, 2, False, False, True),
+        ]
+        best_lb, best_out = pick_best_all_apps_pair(lbs, outs)
+        self.assertIsNotNone(best_lb)
+        self.assertIsNotNone(best_out)
+        self.assertIn("VB-Audio", best_lb.name)
+        self.assertIn("Realtek", best_out.name)
+
+        # Without any virtual device, best_lb should be None (triggers VB-Cable guidance)
+        no_virt_lb, real_out = pick_best_all_apps_pair(lbs[:1], outs[:1])
+        self.assertIsNone(no_virt_lb)
+        self.assertIn("Realtek", real_out.name)
+
+    def test_multichannel_downmix_and_upmix_all_layouts(self):
+        for ch in (1, 2, 3, 4, 5, 6, 8):
+            frames = 128
+            src = np.linspace(-0.4, 0.4, frames * ch, dtype=np.float32).reshape(frames, ch)
+            stereo = AudioEngine._downmix_to_stereo(src, ch)
+            self.assertEqual(stereo.shape, (frames, 2), f"downmix shape mismatch for {ch}ch")
+            self.assertTrue(np.all(np.isfinite(stereo)))
+            self.assertLessEqual(float(np.max(np.abs(stereo))), 1.0)
+            up = AudioEngine._upmix_from_stereo(stereo, ch)
+            expected_shape = (frames,) if ch == 1 else (frames, ch)
+            self.assertEqual(up.shape, expected_shape, f"upmix shape mismatch for {ch}ch")
+            self.assertTrue(np.all(np.isfinite(up)))
+
+    def test_auto_route_all_apps_persistence(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "settings.json"
+            self.assertTrue(save_state(replace(default_state(), auto_route_all_apps=False), p))
+            loaded = load_state(p)
+            self.assertFalse(loaded.auto_route_all_apps)
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            raw["auto_route_all_apps"] = "true"
+            p.write_text(json.dumps(raw), encoding="utf-8")
+            self.assertTrue(load_state(p).auto_route_all_apps)
 
 
 if __name__ == "__main__":

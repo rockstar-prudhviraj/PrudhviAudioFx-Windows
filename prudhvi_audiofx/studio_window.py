@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+import webbrowser
 from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List
@@ -509,17 +511,29 @@ class StudioWindow(QMainWindow):
         lay.setContentsMargins(0, 4, 4, 8)
         lay.setSpacing(12)
 
-        # Audio devices card
+        # Audio devices card (All-Apps System Audio Routing)
         dev_card = StudioCard(radius=18)
         dl = QVBoxLayout(dev_card)
         dl.setContentsMargins(20, 16, 20, 16)
         dl.setSpacing(10)
 
         dhdr = QHBoxLayout()
-        dt = QLabel("Audio Routing & Windows WASAPI Devices")
+        dt = QLabel("All-Apps System Audio Routing (Windows WASAPI)")
         dt.setStyleSheet(f"color: {STUDIO_TEXT_PRIMARY}; font-size: 14px; font-weight: 800; border: none; background: transparent;")
         dhdr.addWidget(dt)
+        self._routing_badge = QLabel("● CHECKING")
+        self._routing_badge.setStyleSheet(
+            f"color: {STUDIO_TEXT_SECONDARY}; background: rgba(255,255,255,0.06); "
+            f"border: 1px solid rgba(255,255,255,0.12); border-radius: 9px; padding: 3px 9px; font-size: 10px; font-weight: 800;"
+        )
+        dhdr.addWidget(self._routing_badge)
         dhdr.addStretch()
+        auto_btn = QPushButton("Auto-Detect Best")
+        auto_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        auto_btn.setToolTip("Automatically pick the best virtual audio cable + real headphones/speakers")
+        auto_btn.clicked.connect(self._auto_select_devices)
+        dhdr.addWidget(auto_btn)
+        self._auto_btn = auto_btn
         ref_btn = QPushButton("↻ Refresh Devices")
         ref_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         ref_btn.clicked.connect(self._refresh_devices)
@@ -529,10 +543,10 @@ class StudioWindow(QMainWindow):
 
         dev_grid = QGridLayout()
         dev_grid.setHorizontalSpacing(16)
-        dev_grid.setVerticalSpacing(8)
-        l_in = QLabel("Loopback Input (System Capture Source):")
+        dev_grid.setVerticalSpacing(6)
+        l_in = QLabel("Loopback Input (All-Apps Capture Source):")
         l_in.setStyleSheet(f"color: {STUDIO_TEXT_SECONDARY}; font-size: 11px; border: none; background: transparent;")
-        l_out = QLabel("Output Device (Player & Capture Destination):")
+        l_out = QLabel("Output Device (Real Speakers / Headphones):")
         l_out.setStyleSheet(f"color: {STUDIO_TEXT_SECONDARY}; font-size: 11px; border: none; background: transparent;")
         self._cmb_capture = QComboBox()
         self._cmb_output = QComboBox()
@@ -544,10 +558,43 @@ class StudioWindow(QMainWindow):
         dev_grid.addWidget(self._cmb_output, 1, 1)
         dl.addLayout(dev_grid)
 
-        tip = QLabel("Tip: For Spotify/YouTube with zero double-audio, set Windows/app output to a Virtual Audio Cable, pick its [Loopback] above, and set Output Device to your real Headphones.")
-        tip.setWordWrap(True)
-        tip.setStyleSheet(f"color: {STUDIO_TEXT_SECONDARY}; font-size: 11px; border: none; background: transparent;")
-        dl.addWidget(tip)
+        act_row = QHBoxLayout()
+        act_row.setSpacing(8)
+        self._auto_route_btn = QPushButton("Auto-Route All Apps: ON")
+        self._auto_route_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._auto_route_btn.setToolTip(
+            "When Live Capture starts on a virtual audio device, automatically switches Windows default playback "
+            "to it so Spotify, Chrome, YouTube, Discord & Games all get FX with zero echo — and restores your real speakers on stop/exit."
+        )
+        self._auto_route_btn.clicked.connect(
+            lambda: self._update_custom(auto_route_all_apps=not self._state.auto_route_all_apps, keep_preset=True)
+        )
+        act_row.addWidget(self._auto_route_btn)
+
+        self._btn_win_sound = QPushButton("Windows Sound")
+        self._btn_win_sound.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_win_sound.clicked.connect(lambda: self._open_system_uri("ms-settings:sound"))
+        act_row.addWidget(self._btn_win_sound)
+
+        self._btn_per_app = QPushButton("Per-App Routing")
+        self._btn_per_app.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_per_app.clicked.connect(lambda: self._open_system_uri("ms-settings:apps-volume"))
+        act_row.addWidget(self._btn_per_app)
+
+        self._btn_vbcable = QPushButton("Get Free VB-Cable")
+        self._btn_vbcable.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_vbcable.clicked.connect(lambda: webbrowser.open("https://vb-audio.com/Cable/"))
+        act_row.addWidget(self._btn_vbcable)
+        act_row.addStretch()
+        dl.addLayout(act_row)
+
+        self._routing_tip = QLabel(
+            "Auto-route switches Windows playback to your virtual audio device while Live Capture is active "
+            "and safely restores your real speakers/headphones when stopped or closed (even after a crash)."
+        )
+        self._routing_tip.setWordWrap(True)
+        self._routing_tip.setStyleSheet(f"color: {STUDIO_TEXT_SECONDARY}; font-size: 11px; border: none; background: transparent;")
+        dl.addWidget(self._routing_tip)
         lay.addWidget(dev_card)
 
         # Themes card
@@ -723,6 +770,7 @@ class StudioWindow(QMainWindow):
         self.engine.position_changed.connect(self._on_position_changed)
         self.engine.playing_changed.connect(self._on_playing_changed)
         self.engine.capture_changed.connect(self._on_capture_changed)
+        self.engine.routing_changed.connect(self._on_routing_changed)
         self.engine.export_finished.connect(self._on_export_finished)
         self.engine.sleep_remaining_changed.connect(self._on_sleep_remaining)
         self.engine.sleep_finished.connect(self._on_sleep_finished)
@@ -883,20 +931,87 @@ class StudioWindow(QMainWindow):
     def _flush_save(self) -> None:
         save_state(self._state)
 
+    def _open_system_uri(self, uri: str) -> None:
+        try:
+            os.startfile(uri)  # type: ignore[attr-defined]
+        except Exception as exc:
+            self._on_status(f"Could not open {uri}: {exc}", "warn")
+
+    def _auto_select_devices(self) -> None:
+        self._saved_capture_name = ""
+        self._saved_output_name = ""
+        self._state = replace(
+            self._state,
+            capture_device_name="",
+            output_device_name="",
+            auto_route_all_apps=True,
+        ).sanitized()
+        self._refresh_devices()
+        self.engine.update_state(self._state)
+        self._save_timer.start()
+        self._on_status("Auto-selected best all-apps audio devices", "info")
+
+    def _on_routing_changed(self, active: bool, detail: str) -> None:
+        if active:
+            self._routing_badge.setText("●  ALL APPS LIVE")
+            self._routing_badge.setStyleSheet(
+                f"color: {STATUS_LIVE}; background: rgba(74,222,128,0.12); "
+                f"border: 1px solid rgba(74,222,128,0.35); border-radius: 9px; padding: 3px 9px; font-size: 10px; font-weight: 800;"
+            )
+        else:
+            self._update_routing_badge()
+
+    def _update_routing_badge(self, has_virtual: bool | None = None, best_lb: str = "", best_out: str = "") -> None:
+        if has_virtual is None:
+            has_virtual, best_lb, best_out = self.engine.get_routing_summary()
+        if self.engine.is_routed_all_apps():
+            self._routing_badge.setText("●  ALL APPS LIVE")
+            self._routing_badge.setStyleSheet(
+                f"color: {STATUS_LIVE}; background: rgba(74,222,128,0.12); "
+                f"border: 1px solid rgba(74,222,128,0.35); border-radius: 9px; padding: 3px 9px; font-size: 10px; font-weight: 800;"
+            )
+        elif has_virtual:
+            self._routing_badge.setText("●  ALL APPS READY")
+            self._routing_badge.setStyleSheet(
+                f"color: {STATUS_LIVE}; background: rgba(74,222,128,0.10); "
+                f"border: 1px solid rgba(74,222,128,0.28); border-radius: 9px; padding: 3px 9px; font-size: 10px; font-weight: 800;"
+            )
+            if best_lb and best_out:
+                self._routing_tip.setText(
+                    f"Ready for all apps: Auto-route will send Spotify, Chrome, YouTube, Discord & Games through "
+                    f"\"{best_lb}\" → \"{best_out}\" while Live Capture is ON, and automatically restore your speakers when stopped."
+                )
+        else:
+            self._routing_badge.setText("●  VIRTUAL CABLE NEEDED")
+            self._routing_badge.setStyleSheet(
+                f"color: {STATUS_WARN}; background: rgba(251,191,36,0.10); "
+                f"border: 1px solid rgba(251,191,36,0.30); border-radius: 9px; padding: 3px 9px; font-size: 10px; font-weight: 800;"
+            )
+            self._routing_tip.setText(
+                "No virtual audio device detected yet. Click \"Get Free VB-Cable\" (free 1-minute install), restart or click Refresh Devices, "
+                "and PrudhviAudioFx will automatically apply FX to every Windows app with zero echo."
+            )
+
     def _refresh_devices(self) -> None:
         loopbacks, outputs = self.engine.list_devices()
+        has_virtual, best_lb, best_out = self.engine.get_routing_summary(loopbacks, outputs)
+
         self._cmb_capture.blockSignals(True)
         self._cmb_output.blockSignals(True)
         self._cmb_capture.clear()
         self._cmb_output.clear()
 
-        self._cmb_capture.addItem("Default System Loopback", "")
+        auto_lb_lbl = f"Auto (Best Virtual — {best_lb})" if has_virtual and best_lb else "Auto (Default System Loopback)"
+        self._cmb_capture.addItem(auto_lb_lbl, "")
         for d in loopbacks:
-            self._cmb_capture.addItem(f"{d.name} ({d.sample_rate // 1000} kHz)", d.name)
+            tag = " [Virtual • All Apps]" if d.is_virtual else ""
+            self._cmb_capture.addItem(f"{d.name}{tag} ({d.sample_rate // 1000} kHz, {d.channels}ch)", d.name)
 
-        self._cmb_output.addItem("Default Windows Output", "")
+        auto_out_lbl = f"Auto (Real Output — {best_out})" if best_out else "Auto (Default Windows Output)"
+        self._cmb_output.addItem(auto_out_lbl, "")
         for d in outputs:
-            self._cmb_output.addItem(f"{d.name} ({d.sample_rate // 1000} kHz)", d.name)
+            tag = " [Virtual]" if d.is_virtual else ""
+            self._cmb_output.addItem(f"{d.name}{tag} ({d.sample_rate // 1000} kHz, {d.channels}ch)", d.name)
 
         # Preserve saved device preferences even if temporarily unplugged
         if self._saved_capture_name and self._cmb_capture.findData(self._saved_capture_name) < 0:
@@ -910,6 +1025,7 @@ class StudioWindow(QMainWindow):
         self._cmb_output.setCurrentIndex(max(0, out_idx))
         self._cmb_capture.blockSignals(False)
         self._cmb_output.blockSignals(False)
+        self._update_routing_badge(has_virtual, best_lb, best_out)
 
     def _on_device_changed(self) -> None:
         cap = str(self._cmb_capture.currentData() or "")
@@ -1192,6 +1308,12 @@ class StudioWindow(QMainWindow):
             b.setStyleSheet(chip_style(m == self._sleep_minutes, rad=9))
 
         self._eight_d_btn.setStyleSheet(chip_style(self._state.eight_d, rad=12))
+        self._auto_route_btn.setText("Auto-Route All Apps: ON" if self._state.auto_route_all_apps else "Auto-Route All Apps: OFF")
+        self._auto_route_btn.setStyleSheet(chip_style(self._state.auto_route_all_apps, rad=9))
+        self._auto_btn.setStyleSheet(chip_style(False, rad=9))
+        self._btn_win_sound.setStyleSheet(chip_style(False, rad=9))
+        self._btn_per_app.setStyleSheet(chip_style(False, rad=9))
+        self._btn_vbcable.setStyleSheet(chip_style(False, rad=9))
         self._capture_quick_btn.setStyleSheet(chip_style(self.engine.is_capturing, rad=12))
         self._capture_spatial_btn.setStyleSheet(chip_style(self.engine.is_capturing, rad=12))
         self._reset_eq_btn.setStyleSheet(chip_style(False, rad=9))

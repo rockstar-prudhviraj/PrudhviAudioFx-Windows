@@ -99,6 +99,7 @@ def load_state(path: Path | None = None) -> OmniFxState:
             loop_track=_safe_bool(raw.get("loop_track"), True),
             capture_device_name=str(raw.get("capture_device_name") or ""),
             output_device_name=str(raw.get("output_device_name") or ""),
+            auto_route_all_apps=_safe_bool(raw.get("auto_route_all_apps"), True),
         ).sanitized()
     except Exception:
         return default_state()
@@ -128,6 +129,7 @@ def save_state(state: OmniFxState, path: Path | None = None) -> bool:
             "loop_track": safe.loop_track,
             "capture_device_name": safe.capture_device_name,
             "output_device_name": safe.output_device_name,
+            "auto_route_all_apps": safe.auto_route_all_apps,
         }
         data = json.dumps(payload, indent=2, allow_nan=False)
         fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")

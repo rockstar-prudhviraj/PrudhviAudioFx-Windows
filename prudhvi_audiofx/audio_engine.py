@@ -16,6 +16,13 @@ from PySide6.QtMultimedia import QAudioDecoder, QAudioFormat
 
 from .dsp_bridge import MeterSnapshot, RealTimeDsp
 from .models import OmniFxState, default_state
+from .windows_routing import (
+    activate_all_apps_routing,
+    is_virtual_audio_device,
+    normalize_device_name,
+    pick_best_all_apps_pair,
+    restore_default_output,
+)
 
 try:
     import pyaudiowpatch as pyaudio
@@ -42,13 +49,11 @@ class AudioDeviceInfo:
     channels: int
     is_loopback: bool
     is_default: bool = False
+    is_virtual: bool = False
 
 
 def _normalize_device_name(name: str) -> str:
-    clean = (name or "").strip().lower()
-    if clean.endswith("[loopback]"):
-        clean = clean[: -len("[loopback]")].strip()
-    return clean
+    return normalize_device_name(name)
 
 
 class AudioEngine(QObject):
@@ -72,6 +77,7 @@ class AudioEngine(QObject):
     sleep_remaining_changed = Signal(int)      # remaining seconds
     sleep_finished = Signal()
     devices_changed = Signal()
+    routing_changed = Signal(bool, str)        # (auto_routed_active, detail)
 
     def __init__(self, initial_state: Optional[OmniFxState] = None, parent: Optional[QObject] = None):
         super().__init__(parent)
@@ -108,6 +114,8 @@ class AudioEngine(QObject):
         self._capture_gen: int = 0
         self._capture_thread: Optional[threading.Thread] = None
         self._capture_stop_evt: Optional[threading.Event] = None
+        self._capture_routed: bool = False
+        self._active_capture_cfg: tuple[str, str, bool] = ("", "", True)
 
         # Export guard
         self._export_lock = threading.Lock()
@@ -163,10 +171,31 @@ class AudioEngine(QObject):
         with self._state_lock:
             return self._state
 
+    def is_routed_all_apps(self) -> bool:
+        return self._capture_routed
+
     def update_state(self, new_state: OmniFxState) -> None:
         safe = new_state.sanitized()
         with self._state_lock:
+            old = self._state
             self._state = safe
+        # Hot-restart live capture when routing/device settings change mid-session
+        routing_changed = (
+            old.capture_device_name != safe.capture_device_name
+            or old.output_device_name != safe.output_device_name
+            or old.auto_route_all_apps != safe.auto_route_all_apps
+        )
+        if routing_changed and self._capture_running and not self._shutting_down:
+            self.restart_capture()
+
+    def get_routing_summary(self, loopbacks: Optional[List[AudioDeviceInfo]] = None, outputs: Optional[List[AudioDeviceInfo]] = None) -> tuple[bool, str, str]:
+        """Return (has_virtual_sink, best_loopback_name, best_output_name)."""
+        if loopbacks is None or outputs is None:
+            loopbacks, outputs = self.list_devices()
+        best_lb, best_out = pick_best_all_apps_pair(loopbacks, outputs)
+        if best_lb is not None and best_out is not None:
+            return True, best_lb.name, best_out.name
+        return False, "", (best_out.name if best_out is not None else "")
 
     def get_meters(self) -> MeterSnapshot:
         if not self._player_running and not self._capture_running:
@@ -210,10 +239,10 @@ class AudioEngine(QObject):
                     if info.get("isLoopbackDevice", False):
                         ch = max(1, int(info.get("maxInputChannels", 2)))
                         is_def = bool(default_out_name and default_out_name == _normalize_device_name(name))
-                        loopbacks.append(AudioDeviceInfo(i, name, sr, ch, True, is_def))
+                        loopbacks.append(AudioDeviceInfo(i, name, sr, ch, True, is_def, is_virtual_audio_device(name)))
                     elif int(info.get("maxOutputChannels", 0)) >= 1:
                         ch = max(1, int(info.get("maxOutputChannels", 2)))
-                        outputs.append(AudioDeviceInfo(i, name, sr, ch, False, i == default_out_idx))
+                        outputs.append(AudioDeviceInfo(i, name, sr, ch, False, i == default_out_idx, is_virtual_audio_device(name)))
             except Exception as exc:
                 LOGGER.warning("Device scan failed: %s", exc)
                 self.status_changed.emit(f"Device scan failed: {exc}", "warn")
@@ -728,6 +757,12 @@ class AudioEngine(QObject):
         else:
             self.start_capture()
 
+    def restart_capture(self) -> None:
+        if not self._capture_running or self._shutting_down:
+            return
+        self.stop_capture()
+        self.start_capture()
+
     def start_capture(self) -> None:
         if self._shutting_down:
             return
@@ -770,13 +805,126 @@ class AudioEngine(QObject):
         if stop_evt is not None:
             stop_evt.set()
         if t is not None and t.is_alive() and t is not threading.current_thread():
-            t.join(timeout=2.0)
+            t.join(timeout=1.5)
+
+        restored = restore_default_output()
+        if self._capture_routed or restored:
+            self._capture_routed = False
+            self.routing_changed.emit(False, restored or "")
+
         if was_running:
             self.capture_changed.emit(False)
-            self.status_changed.emit("System Capture stopped", "info")
+            if restored:
+                self.status_changed.emit(f"Capture stopped — restored Windows output to {restored}", "info")
+            else:
+                self.status_changed.emit("System Capture stopped", "info")
+
+    def _open_wasapi_stream_with_fallback(self, p, dev_idx: int, is_input: bool, sample_rate: int, native_ch: int):
+        """Open a WASAPI stream trying native channel count -> stereo -> mono and float32 -> int16."""
+        ch_candidates = []
+        for ch in (native_ch, 2, 1):
+            ch_i = max(1, int(ch))
+            if ch_i <= max(1, int(native_ch)) and ch_i not in ch_candidates:
+                ch_candidates.append(ch_i)
+
+        fmt_candidates = [
+            (pyaudio.paFloat32, np.float32, False),
+            (pyaudio.paInt16, np.int16, True),
+        ]
+        last_err: Optional[Exception] = None
+        for ch in ch_candidates:
+            for pa_fmt, np_dtype, is_int16 in fmt_candidates:
+                try:
+                    kwargs = dict(
+                        format=pa_fmt,
+                        channels=ch,
+                        rate=sample_rate,
+                        frames_per_buffer=BLOCK_FRAMES,
+                    )
+                    if is_input:
+                        kwargs["input"] = True
+                        kwargs["input_device_index"] = dev_idx
+                    else:
+                        kwargs["output"] = True
+                        kwargs["output_device_index"] = dev_idx
+                    stream = p.open(**kwargs)
+                    return stream, ch, np_dtype, is_int16
+                except Exception as exc:
+                    last_err = exc
+        raise RuntimeError(f"Could not open WASAPI device #{dev_idx} ({sample_rate} Hz, {native_ch}ch): {last_err}")
+
+    def _resolve_capture_pair(self, p, state0: OmniFxState):
+        """Resolve (lb_info, out_info) with smart virtual-device pairing BEFORE switching Windows default."""
+        wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
+        wasapi_idx = int(wasapi.get("index", -2))
+        default_out_idx = int(wasapi.get("defaultOutputDevice", -1))
+
+        loopbacks_raw = []
+        outputs_raw = []
+        loopback_infos = []
+        output_infos = []
+        for i in range(p.get_device_count()):
+            try:
+                info = p.get_device_info_by_index(i)
+            except Exception:
+                continue
+            if int(info.get("hostApi", -1)) != wasapi_idx:
+                continue
+            name = str(info.get("name", f"Device {i}"))
+            sr = int(info.get("defaultSampleRate", TARGET_SAMPLE_RATE)) or TARGET_SAMPLE_RATE
+            if info.get("isLoopbackDevice", False):
+                ch = max(1, int(info.get("maxInputChannels", 2)))
+                loopbacks_raw.append(info)
+                loopback_infos.append(AudioDeviceInfo(i, name, sr, ch, True, False, is_virtual_audio_device(name)))
+            elif int(info.get("maxOutputChannels", 0)) >= 1:
+                ch = max(1, int(info.get("maxOutputChannels", 2)))
+                outputs_raw.append(info)
+                output_infos.append(AudioDeviceInfo(i, name, sr, ch, False, i == default_out_idx, is_virtual_audio_device(name)))
+
+        if not loopbacks_raw or not outputs_raw:
+            raise RuntimeError("No WASAPI loopback or output audio devices found.")
+
+        # 1) Pick Output device (prefer user's explicit choice, else real default output)
+        out_info = None
+        if state0.output_device_name:
+            target_out = _normalize_device_name(state0.output_device_name)
+            for info in outputs_raw:
+                if _normalize_device_name(str(info.get("name", ""))) == target_out:
+                    out_info = info
+                    break
+        if out_info is None:
+            # Prefer physical (non-virtual) default output so we never accidentally output back to a virtual sink
+            best_lb, best_out = pick_best_all_apps_pair(loopback_infos, output_infos)
+            if best_out is not None:
+                out_info = next((o for o in outputs_raw if int(o.get("index", -1)) == best_out.index), None)
+        if out_info is None:
+            out_info = p.get_device_info_by_index(default_out_idx)
+
+        out_norm = _normalize_device_name(str(out_info.get("name", "")))
+
+        # 2) Pick Loopback input device (prefer user's choice, else best virtual cable for ALL apps)
+        lb_info = None
+        if state0.capture_device_name:
+            target_lb = _normalize_device_name(state0.capture_device_name)
+            for info in loopbacks_raw:
+                if _normalize_device_name(str(info.get("name", ""))) == target_lb:
+                    lb_info = info
+                    break
+        if lb_info is None:
+            best_lb, _ = pick_best_all_apps_pair(
+                loopback_infos,
+                [o for o in output_infos if _normalize_device_name(o.name) == out_norm] or output_infos,
+            )
+            if best_lb is not None:
+                lb_info = next((l for l in loopbacks_raw if int(l.get("index", -1)) == best_lb.index), None)
+        if lb_info is None:
+            lb_info = p.get_default_wasapi_loopback()
+
+        return lb_info, out_info
 
     def _capture_loop(self, gen: int, stop_evt: threading.Event) -> None:
         retries_left = 2
+        routed_by_us = False
         try:
             while not stop_evt.is_set():
                 p = None
@@ -787,84 +935,123 @@ class AudioEngine(QObject):
                     with _PORTAUDIO_LOCK:
                         p = pyaudio.PyAudio()
                         state0 = self.get_state()
-
-                        lb_info = None
-                        wasapi = p.get_host_api_info_by_type(pyaudio.paWASAPI)
-                        if state0.capture_device_name:
-                            target_lb = state0.capture_device_name.strip().lower()
-                            for i in range(p.get_device_count()):
-                                info = p.get_device_info_by_index(i)
-                                if info.get("isLoopbackDevice", False) and str(info.get("name", "")).strip().lower() == target_lb:
-                                    lb_info = info
-                                    break
-                        if lb_info is None:
-                            lb_info = p.get_default_wasapi_loopback()
-
-                        out_idx = self._find_output_index(p, state0.output_device_name)
-                        if out_idx is None:
-                            out_idx = int(wasapi.get("defaultOutputDevice", -1))
-                        out_info = p.get_device_info_by_index(out_idx)
+                        lb_info, out_info = self._resolve_capture_pair(p, state0)
 
                         lb_name = str(lb_info.get("name", ""))
                         out_name = str(out_info.get("name", ""))
                         lb_idx = int(lb_info.get("index", -1))
                         out_dev_idx = int(out_info.get("index", -2))
 
-                        # Strict feedback-loop guard (exact index or normalized device name match)
+                        # Strict feedback-loop guard BEFORE touching Windows default playback
                         if lb_idx == out_dev_idx or (
                             _normalize_device_name(lb_name)
                             and _normalize_device_name(lb_name) == _normalize_device_name(out_name)
                         ):
                             self.status_changed.emit(
-                                "Feedback guard: pick a different Output device (or use Studio Player for zero-echo).",
+                                "All-apps FX needs a Virtual Audio Cable (e.g. free VB-Cable). Open System tab to set up.",
                                 "warn",
                             )
                             return
 
+                        # If capturing a virtual audio device with auto-routing enabled, switch Windows
+                        # default playback to it so EVERY app (Spotify, Chrome, YouTube, Games, Discord)
+                        # flows through PrudhviAudioFx with zero double-audio.
+                        if state0.auto_route_all_apps and is_virtual_audio_device(lb_name) and not is_virtual_audio_device(out_name):
+                            ok_route, route_msg = activate_all_apps_routing(lb_name, out_name)
+                            if ok_route:
+                                routed_by_us = True
+                                self._capture_routed = True
+                                self.routing_changed.emit(True, f"{lb_name} → {out_name}")
+                            else:
+                                LOGGER.warning("Auto-routing skipped: %s", route_msg)
+                                self.status_changed.emit(
+                                    f"Capture active (manual Windows routing needed: {route_msg})",
+                                    "warn",
+                                )
+
                         in_sr = int(lb_info.get("defaultSampleRate", TARGET_SAMPLE_RATE)) or TARGET_SAMPLE_RATE
-                        in_ch = max(1, min(2, int(lb_info.get("maxInputChannels", 2))))
+                        native_in_ch = max(1, int(lb_info.get("maxInputChannels", 2)))
                         out_sr = int(out_info.get("defaultSampleRate", in_sr)) or in_sr
-                        out_ch = max(1, min(2, int(out_info.get("maxOutputChannels", 2))))
+                        native_out_ch = max(1, int(out_info.get("maxOutputChannels", 2)))
 
+                        in_stream, in_ch, in_dtype, in_is_int16 = self._open_wasapi_stream_with_fallback(
+                            p, lb_idx, True, in_sr, native_in_ch
+                        )
+                        out_stream, out_ch, _out_dtype, out_is_int16 = self._open_wasapi_stream_with_fallback(
+                            p, out_dev_idx, False, out_sr, native_out_ch
+                        )
                         capture_dsp = RealTimeDsp(out_sr)
-                        in_stream = p.open(
-                            format=pyaudio.paFloat32,
-                            channels=in_ch,
-                            rate=in_sr,
-                            input=True,
-                            input_device_index=lb_idx,
-                            frames_per_buffer=BLOCK_FRAMES,
-                        )
-                        out_stream = p.open(
-                            format=pyaudio.paFloat32,
-                            channels=out_ch,
-                            rate=out_sr,
-                            output=True,
-                            output_device_index=out_dev_idx,
-                            frames_per_buffer=BLOCK_FRAMES,
-                        )
 
-                    self.status_changed.emit(f"Capturing {lb_name} → {out_name}", "live")
+                    mode_prefix = "All Apps Live" if routed_by_us else "Capturing"
+                    self.status_changed.emit(f"{mode_prefix}: {lb_name} → {out_name}", "live")
                     retries_left = 2
 
+                    last_audio_ts = time.monotonic()
+                    silent_block = np.zeros((BLOCK_FRAMES, 2), dtype=np.float32)
+
                     while not stop_evt.is_set():
-                        raw = in_stream.read(BLOCK_FRAMES, exception_on_overflow=False)
-                        arr = np.frombuffer(raw, dtype=np.float32)
-                        frames = arr.size // in_ch
-                        if frames <= 0:
+                        try:
+                            avail = in_stream.get_read_available()
+                        except Exception:
+                            avail = 0
+
+                        if avail <= 0:
+                            # Smoothly fade reverb tail & spectrum meters during silence without blocking stop_evt!
+                            if time.monotonic() - last_audio_ts > 0.06:
+                                work = silent_block.copy()
+                                capture_dsp.process_in_place(work, self.get_state())
+                                meters = capture_dsp.get_meters()
+                                self._meter_snapshot = meters
+                                if meters.peak > 1e-4:
+                                    out_arr = self._upmix_from_stereo(work, out_ch)
+                                    if out_is_int16:
+                                        out_bytes = np.clip(out_arr * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
+                                    else:
+                                        out_bytes = out_arr.tobytes()
+                                    out_stream.write(out_bytes)
+                                else:
+                                    stop_evt.wait(0.015)
+                                    continue
                             stop_evt.wait(0.005)
                             continue
-                        stereo = self._to_stereo(arr[: frames * in_ch].reshape(frames, in_ch))
+
+                        # Trim excessive latency backlog (>6 blocks) so audio stays synced with video/games
+                        if avail > BLOCK_FRAMES * 6:
+                            drop_frames = avail - BLOCK_FRAMES * 2
+                            try:
+                                in_stream.read(drop_frames, exception_on_overflow=False)
+                            except Exception:
+                                pass
+                            avail = BLOCK_FRAMES
+
+                        read_frames = min(avail, BLOCK_FRAMES)
+                        raw = in_stream.read(read_frames, exception_on_overflow=False)
+                        arr = np.frombuffer(raw, dtype=in_dtype)
+                        frames = arr.size // in_ch
+                        if frames <= 0:
+                            stop_evt.wait(0.004)
+                            continue
+
+                        if in_is_int16:
+                            arr_f = arr[: frames * in_ch].astype(np.float32) / 32768.0
+                        else:
+                            arr_f = arr[: frames * in_ch].astype(np.float32, copy=False)
+
+                        stereo = self._downmix_to_stereo(arr_f.reshape(frames, in_ch), in_ch)
                         if in_sr != out_sr:
                             stereo = self._resample_linear(stereo, in_sr, out_sr)
                         stereo = np.ascontiguousarray(stereo, dtype=np.float32)
+
                         capture_dsp.process_in_place(stereo, self.get_state())
                         self._meter_snapshot = capture_dsp.get_meters()
-                        if out_ch == 1:
-                            out_buf = np.ascontiguousarray(np.mean(stereo, axis=1), dtype=np.float32)
+                        last_audio_ts = time.monotonic()
+
+                        out_arr = self._upmix_from_stereo(stereo, out_ch)
+                        if out_is_int16:
+                            out_bytes = np.clip(out_arr * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
                         else:
-                            out_buf = stereo
-                        out_stream.write(out_buf.tobytes())
+                            out_bytes = out_arr.tobytes()
+                        out_stream.write(out_bytes)
                     return
                 except Exception as exc:
                     LOGGER.warning("System Capture error (retries_left=%d): %s", retries_left, exc)
@@ -891,6 +1078,10 @@ class AudioEngine(QObject):
                             except Exception:
                                 pass
         finally:
+            if routed_by_us:
+                restored = restore_default_output()
+                self._capture_routed = False
+                self.routing_changed.emit(False, restored or "")
             self._finalize_capture_flag(gen)
 
     def _finalize_capture_flag(self, gen: int) -> None:
@@ -1035,6 +1226,7 @@ class AudioEngine(QObject):
         self._cancel_decoder()
         self.pause()
         self.stop_capture()
+        restore_default_output()
         with self._dsp_lock:
             self._dsp.close()
 
@@ -1045,6 +1237,56 @@ class AudioEngine(QObject):
         if arr.shape[1] == 1:
             return np.repeat(arr, 2, axis=1)
         return arr[:, :2]
+
+    @staticmethod
+    def _downmix_to_stereo(arr: np.ndarray, ch: int) -> np.ndarray:
+        """Downmix 1/2/3/4/5/6(5.1)/8(7.1) channel WASAPI frames cleanly into stereo."""
+        if ch <= 1:
+            mono = arr[:, 0] if arr.ndim == 2 else arr
+            return np.stack([mono, mono], axis=1)
+        if ch == 2:
+            return arr[:, :2]
+        # Standard Windows WAVE_FORMAT_EXTENSIBLE order:
+        # 3ch: FL, FR, FC
+        # 4ch (quad): FL, FR, BL, BR
+        # 5ch: FL, FR, FC, BL, BR
+        # 6ch (5.1): FL, FR, FC, LFE, BL/SL, BR/SR
+        # 8ch (7.1): FL, FR, FC, LFE, BL, BR, SL, SR
+        left = arr[:, 0].copy()
+        right = arr[:, 1].copy()
+        if ch == 3:
+            c = arr[:, 2] * 0.7071
+            left += c
+            right += c
+        elif ch == 4:
+            left += arr[:, 2] * 0.5
+            right += arr[:, 3] * 0.5
+        elif ch == 5:
+            c = arr[:, 2] * 0.7071
+            left += c + arr[:, 3] * 0.5
+            right += c + arr[:, 4] * 0.5
+        elif ch >= 6:
+            c = arr[:, 2] * 0.7071
+            left += c + arr[:, 4] * 0.5
+            right += c + arr[:, 5] * 0.5
+            if ch >= 8:
+                left += arr[:, 6] * 0.5
+                right += arr[:, 7] * 0.5
+        # Headroom scale prevents clipping when summing surround channels
+        scale = 0.65 if ch >= 6 else 0.78
+        return np.stack([left * scale, right * scale], axis=1)
+
+    @staticmethod
+    def _upmix_from_stereo(stereo: np.ndarray, out_ch: int) -> np.ndarray:
+        """Map stereo processed audio cleanly to 1/2/4/6/8-channel output streams."""
+        if out_ch == 1:
+            return np.ascontiguousarray(np.mean(stereo, axis=1), dtype=np.float32)
+        if out_ch == 2:
+            return np.ascontiguousarray(stereo[:, :2], dtype=np.float32)
+        out = np.zeros((stereo.shape[0], out_ch), dtype=np.float32)
+        out[:, 0] = stereo[:, 0]
+        out[:, 1] = stereo[:, 1]
+        return np.ascontiguousarray(out, dtype=np.float32)
 
     @staticmethod
     def _resample_linear(stereo: np.ndarray, src_sr: int, dst_sr: int) -> np.ndarray:
