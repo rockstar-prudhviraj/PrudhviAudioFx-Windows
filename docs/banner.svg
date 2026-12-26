@@ -48,7 +48,7 @@
   <!-- Feature Pills -->
   <g transform="translate(242, 202)">
     <rect x="0" y="0" width="128" height="34" rx="17" fill="#7C3AED"/>
-    <text x="64" y="22" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="13" font-weight="800" fill="#FFFFFF">v1.0 WINDOWS</text>
+    <text x="64" y="22" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="13" font-weight="800" fill="#FFFFFF">v1.1 FINAL</text>
 
     <rect x="140" y="0" width="136" height="34" rx="17" fill="rgba(255,255,255,0.08)" stroke="rgba(255,255,255,0.16)"/>
     <text x="208" y="22" text-anchor="middle" font-family="Segoe UI, sans-serif" font-size="13" font-weight="700" fill="#7DD3FC">Native C DSP</text>

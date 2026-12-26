@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from pathlib import Path
 from typing import Dict, List
 
 from PySide6.QtCore import Qt, QTimer
@@ -9,6 +10,7 @@ from PySide6.QtGui import (
     QColor,
     QDragEnterEvent,
     QDropEvent,
+    QFontMetrics,
     QKeySequence,
     QPainter,
     QRadialGradient,
@@ -108,6 +110,10 @@ class StudioWindow(QMainWindow):
         self._pos_sec: float = 0.0
         self._dur_sec: float = 0.0
         self._seeking: bool = False
+        self._shutting_down: bool = False
+        self._full_track_name: str = ""
+        self._saved_capture_name: str = self._state.capture_device_name
+        self._saved_output_name: str = self._state.output_device_name
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — {APP_EDITION}")
         self.setWindowIcon(load_qt_icon())
@@ -604,12 +610,14 @@ class StudioWindow(QMainWindow):
         dsp_txt = "Native C DLL (-O3, zero-overhead)" if self.engine.is_native_dsp else "NumPy Fallback"
         wa_txt = "Available (PyAudioWPatch)" if PYAUDIO_AVAILABLE else "Unavailable"
         ad = QLabel(
-            f"DSP Engine: {dsp_txt}\n"
-            f"WASAPI Loopback: {wa_txt}\n"
-            f"Settings: %APPDATA%\\PrudhviAudioFx\\settings.json\n"
+            f"DSP Engine: {dsp_txt}<br>"
+            f"WASAPI Loopback: {wa_txt}<br>"
+            f"Settings: %APPDATA%\\PrudhviAudioFx\\settings.json<br>"
+            f"Log: %APPDATA%\\PrudhviAudioFx\\app.log<br>"
             f"100% offline • Zero telemetry • Open Source"
         )
-        ad.setStyleSheet(f"color: {STUDIO_TEXT_SECONDARY}; font-size: 11px; line-height: 1.45; border: none; background: transparent;")
+        ad.setTextFormat(Qt.TextFormat.RichText)
+        ad.setStyleSheet(f"color: {STUDIO_TEXT_SECONDARY}; font-size: 11px; border: none; background: transparent;")
         al.addWidget(at)
         al.addWidget(ad)
         bot.addWidget(abt_card, 1)
@@ -711,6 +719,7 @@ class StudioWindow(QMainWindow):
         self.engine.status_changed.connect(self._on_status)
         self.engine.track_loaded.connect(self._on_track_loaded)
         self.engine.decode_progress.connect(self._on_decode_progress)
+        self.engine.export_progress.connect(self._on_export_progress)
         self.engine.position_changed.connect(self._on_position_changed)
         self.engine.playing_changed.connect(self._on_playing_changed)
         self.engine.capture_changed.connect(self._on_capture_changed)
@@ -719,9 +728,19 @@ class StudioWindow(QMainWindow):
         self.engine.sleep_finished.connect(self._on_sleep_finished)
 
     def _setup_shortcuts(self) -> None:
-        QShortcut(QKeySequence(Qt.Key.Key_Space), self, activated=self.engine.toggle_play_pause)
-        QShortcut(QKeySequence("Ctrl+O"), self, activated=self._open_file_dialog)
-        QShortcut(QKeySequence("Ctrl+E"), self, activated=self._toggle_power)
+        sc_space = QShortcut(QKeySequence(Qt.Key.Key_Space), self)
+        sc_space.setContext(Qt.ShortcutContext.WindowShortcut)
+        sc_space.activated.connect(self._on_space_shortcut)
+        sc_open = QShortcut(QKeySequence("Ctrl+O"), self)
+        sc_open.setContext(Qt.ShortcutContext.WindowShortcut)
+        sc_open.activated.connect(self._open_file_dialog)
+        sc_fx = QShortcut(QKeySequence("Ctrl+E"), self)
+        sc_fx.setContext(Qt.ShortcutContext.WindowShortcut)
+        sc_fx.activated.connect(self._toggle_power)
+
+    def _on_space_shortcut(self) -> None:
+        if QApplication.activePopupWidget() is None:
+            self.engine.toggle_play_pause()
 
     def _setup_tray(self) -> None:
         self._tray = QSystemTrayIcon(load_qt_icon(), self)
@@ -746,34 +765,55 @@ class StudioWindow(QMainWindow):
         self.showNormal()
         self.activateWindow()
 
-    def _quit_app(self) -> None:
+    def _perform_shutdown(self) -> None:
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        try:
+            self._anim_timer.stop()
+        except Exception:
+            pass
         self._save_timer.stop()
         self._flush_save()
         self.engine.shutdown()
-        self._tray.hide()
+        try:
+            self._tray.hide()
+        except Exception:
+            pass
+
+    def _quit_app(self) -> None:
+        self._perform_shutdown()
         QApplication.quit()
 
     def closeEvent(self, event):
-        self._save_timer.stop()
-        self._flush_save()
-        self.engine.shutdown()
-        self._tray.hide()
+        self._perform_shutdown()
         super().closeEvent(event)
 
     # Drag & drop audio files
     def dragEnterEvent(self, event: QDragEnterEvent):
         if event.mimeData().hasUrls():
             for u in event.mimeData().urls():
-                if u.isLocalFile() and u.toLocalFile().lower().endswith(AUDIO_EXTENSIONS):
-                    event.acceptProposedAction()
-                    return
+                if u.isLocalFile():
+                    local = u.toLocalFile()
+                    if local and local.lower().endswith(AUDIO_EXTENSIONS) and Path(local).is_file():
+                        event.acceptProposedAction()
+                        return
         event.ignore()
 
     def dropEvent(self, event: QDropEvent):
+        if not event.mimeData().hasUrls():
+            return
         for u in event.mimeData().urls():
-            if u.isLocalFile() and u.toLocalFile().lower().endswith(AUDIO_EXTENSIONS):
-                self.engine.load_file(u.toLocalFile())
-                return
+            if u.isLocalFile():
+                local = u.toLocalFile()
+                if local and local.lower().endswith(AUDIO_EXTENSIONS) and Path(local).is_file():
+                    self.engine.load_file(local)
+                    return
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "_track_lbl"):
+            self._update_track_label()
 
     # ------------------------------------------------------------------
     # State Actions
@@ -781,6 +821,8 @@ class StudioWindow(QMainWindow):
     def select_tab(self, index: int) -> None:
         self._stack.setCurrentIndex(index)
         self._apply_button_styles()
+        if hasattr(self, "_anim_timer"):
+            self._on_anim_tick()
 
     def _toggle_power(self) -> None:
         self._state = replace(self._state, enabled=not self._state.enabled).sanitized()
@@ -856,8 +898,14 @@ class StudioWindow(QMainWindow):
         for d in outputs:
             self._cmb_output.addItem(f"{d.name} ({d.sample_rate // 1000} kHz)", d.name)
 
-        cap_idx = self._cmb_capture.findData(self._state.capture_device_name)
-        out_idx = self._cmb_output.findData(self._state.output_device_name)
+        # Preserve saved device preferences even if temporarily unplugged
+        if self._saved_capture_name and self._cmb_capture.findData(self._saved_capture_name) < 0:
+            self._cmb_capture.addItem(f"{self._saved_capture_name} (disconnected)", self._saved_capture_name)
+        if self._saved_output_name and self._cmb_output.findData(self._saved_output_name) < 0:
+            self._cmb_output.addItem(f"{self._saved_output_name} (disconnected)", self._saved_output_name)
+
+        cap_idx = self._cmb_capture.findData(self._saved_capture_name)
+        out_idx = self._cmb_output.findData(self._saved_output_name)
         self._cmb_capture.setCurrentIndex(max(0, cap_idx))
         self._cmb_output.setCurrentIndex(max(0, out_idx))
         self._cmb_capture.blockSignals(False)
@@ -866,6 +914,8 @@ class StudioWindow(QMainWindow):
     def _on_device_changed(self) -> None:
         cap = str(self._cmb_capture.currentData() or "")
         out = str(self._cmb_output.currentData() or "")
+        self._saved_capture_name = cap
+        self._saved_output_name = out
         self._state = replace(self._state, capture_device_name=cap, output_device_name=out).sanitized()
         self.engine.update_state(self._state)
         self._save_timer.start()
@@ -888,7 +938,11 @@ class StudioWindow(QMainWindow):
         default_name = f"{self.engine.track_name}_{safe_preset}.wav"
         path, _ = QFileDialog.getSaveFileName(self, "Export Processed WAV", default_name, "WAV Audio (*.wav)")
         if path:
-            self._on_status(f"Exporting {path}...", "info")
+            self._btn_export.setEnabled(False)
+            self._btn_export.setText("Exporting...")
+            self._decode_bar.setVisible(True)
+            self._decode_bar.setValue(0)
+            self._on_status(f"Exporting {Path(path).name}...", "info")
             self.engine.export_processed_wav(path)
 
     def _on_seek_released(self) -> None:
@@ -903,6 +957,24 @@ class StudioWindow(QMainWindow):
         self._status_level = level
         self._status_pill.setToolTip(msg)
         self._update_status_pill()
+        self._update_track_label()
+
+    def _update_track_label(self) -> None:
+        base = self._full_track_name or "No track loaded — click Open Audio, ♪ Demo, or Live Capture"
+        if self._status_level in ("error", "warn") and self._status_msg:
+            prefix = "⚠ " if self._status_level == "warn" else "✖ "
+            text = f"{prefix}{self._status_msg}" if not self._full_track_name else f"{base}  •  {prefix}{self._status_msg}"
+            tooltip = f"{base}\n{self._status_msg}"
+            color = STATUS_ERROR if self._status_level == "error" else STATUS_WARN
+        else:
+            text = base
+            tooltip = base
+            color = STUDIO_TEXT_PRIMARY
+        self._track_lbl.setToolTip(tooltip)
+        self._track_lbl.setStyleSheet(f"color: {color}; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+        avail = max(140, self._track_lbl.width() - 4)
+        elided = QFontMetrics(self._track_lbl.font()).elidedText(text, Qt.TextElideMode.ElideMiddle, avail)
+        self._track_lbl.setText(elided)
 
     def _update_status_pill(self) -> None:
         if not self._state.enabled:
@@ -924,13 +996,18 @@ class StudioWindow(QMainWindow):
         )
 
     def _on_track_loaded(self, name: str, dur: float) -> None:
+        self._full_track_name = name
         self._dur_sec = dur
-        self._track_lbl.setText(f"{name}  •  {self._status_msg}" if self._status_level == "warn" else name)
         self._lbl_dur.setText(self._fmt_time(dur))
+        self._update_track_label()
 
     def _on_decode_progress(self, pct: int) -> None:
         self._decode_bar.setVisible(0 < pct < 100)
         self._decode_bar.setValue(pct)
+
+    def _on_export_progress(self, pct: int) -> None:
+        self._decode_bar.setVisible(0 <= pct < 100)
+        self._decode_bar.setValue(max(0, min(100, pct)))
 
     def _on_position_changed(self, cur: float, dur: float) -> None:
         self._pos_sec = cur
@@ -953,8 +1030,11 @@ class StudioWindow(QMainWindow):
         self._update_status_pill()
 
     def _on_export_finished(self, ok: bool, detail: str) -> None:
+        self._btn_export.setEnabled(True)
+        self._btn_export.setText("Export WAV")
+        self._decode_bar.setVisible(False)
         if ok:
-            self._on_status(f"Exported: {detail}", "info")
+            self._on_status(f"Exported: {Path(detail).name}", "info")
             if not self._headless_capture:
                 QMessageBox.information(self, "Export Complete", f"Saved processed audio to:\n{detail}")
         else:
@@ -980,14 +1060,21 @@ class StudioWindow(QMainWindow):
     # Rendering & Styling
     # ------------------------------------------------------------------
     def _on_anim_tick(self) -> None:
+        if self._shutting_down or not self.isVisible() or self.isMinimized():
+            return
+        cur_tab = self._stack.currentIndex()
+        if cur_tab not in (0, 2):
+            return
         meters = self.engine.get_meters()
         active_audio = self.engine.is_playing or self.engine.is_capturing
-        self._spectrum.update_data(meters.bands, self._state.theme, self._state.enabled, active_audio)
-        self._radar.update_state(
-            self._state,
-            orbit_phase=meters.orbit_phase if active_audio else None,
-            step=True,
-        )
+        if cur_tab == 0:
+            self._spectrum.update_data(meters.bands, self._state.theme, self._state.enabled, active_audio)
+        elif cur_tab == 2:
+            self._radar.update_state(
+                self._state,
+                orbit_phase=meters.orbit_phase if active_audio else None,
+                step=True,
+            )
 
     def _apply_all_ui(self, immediate_save: bool = False) -> None:
         self.engine.update_state(self._state)

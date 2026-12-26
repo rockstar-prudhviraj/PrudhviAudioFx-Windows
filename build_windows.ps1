@@ -1,7 +1,7 @@
-$ErrorActionPreference = "Stop"
+﻿$ErrorActionPreference = "Stop"
 
 Write-Host "=== Compiling native C DSP engine (prudhvi_dsp.dll) ===" -ForegroundColor Cyan
-gcc -O3 -shared -Wall -Wextra -o native/prudhvi_dsp.dll native/prudhvi_dsp.c -lm
+gcc -O3 -shared -Wall -Wextra -Werror -o native/prudhvi_dsp.dll native/prudhvi_dsp.c -lm
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "=== Generating app icons ===" -ForegroundColor Cyan
@@ -16,4 +16,4 @@ Write-Host "=== Building standalone executable via PyInstaller ===" -ForegroundC
 python -m PyInstaller --noconfirm --clean PrudhviAudioFx.spec
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-Get-Item "dist/PrudhviAudioFx-Windows-v1.0.exe" | Select-Object Name, Length, LastWriteTime
+Get-Item "dist/PrudhviAudioFx-Windows-v1.1.exe" | Select-Object Name, Length, LastWriteTime

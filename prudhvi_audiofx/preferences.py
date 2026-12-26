@@ -1,21 +1,54 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import tempfile
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .models import AppTheme, EngineMode, OmniFxState, ReverbMode, default_state
 
+_LOGGER_CONFIGURED = False
 
-def _config_dir() -> Path:
+
+def config_dir() -> Path:
     appdata = os.environ.get("APPDATA")
     base = Path(appdata) if appdata else Path.home() / ".config"
     return base / "PrudhviAudioFx"
 
 
 def settings_path() -> Path:
-    return _config_dir() / "settings.json"
+    return config_dir() / "settings.json"
+
+
+def log_path() -> Path:
+    return config_dir() / "app.log"
+
+
+def setup_logging() -> logging.Logger:
+    global _LOGGER_CONFIGURED
+    logger = logging.getLogger("PrudhviAudioFx")
+    if _LOGGER_CONFIGURED:
+        return logger
+    logger.setLevel(logging.INFO)
+    try:
+        d = config_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            str(log_path()),
+            maxBytes=512 * 1024,
+            backupCount=1,
+            encoding="utf-8",
+        )
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s [%(levelname)s] %(threadName)s: %(message)s")
+        )
+        logger.addHandler(handler)
+    except Exception:
+        pass
+    _LOGGER_CONFIGURED = True
+    return logger
 
 
 def _safe_enum(enum_cls, name, fallback):
@@ -23,6 +56,20 @@ def _safe_enum(enum_cls, name, fallback):
         return enum_cls[str(name)]
     except Exception:
         return fallback
+
+
+def _safe_bool(value, fallback: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off", ""):
+            return False
+    return fallback
 
 
 def load_state(path: Path | None = None) -> OmniFxState:
@@ -34,13 +81,13 @@ def load_state(path: Path | None = None) -> OmniFxState:
         if not isinstance(raw, dict):
             return default_state()
         return OmniFxState(
-            enabled=raw.get("enabled", True),
-            selected_preset=raw.get("selected_preset", "Slowed + Reverb"),
+            enabled=_safe_bool(raw.get("enabled"), True),
+            selected_preset=str(raw.get("selected_preset", "Slowed + Reverb") or "Slowed + Reverb"),
             bass_db=raw.get("bass_db", 6.0),
             mid_db=raw.get("mid_db", 1.0),
             treble_db=raw.get("treble_db", -2.0),
             surround_3d=raw.get("surround_3d", 650),
-            eight_d=raw.get("eight_d", False),
+            eight_d=_safe_bool(raw.get("eight_d"), False),
             eight_d_rate=raw.get("eight_d_rate", 0.25),
             loudness_boost_mb=raw.get("loudness_boost_mb", 200),
             reverb_mode=_safe_enum(ReverbMode, raw.get("reverb_mode"), ReverbMode.LARGE_HALL),
@@ -49,9 +96,9 @@ def load_state(path: Path | None = None) -> OmniFxState:
             master_volume=raw.get("master_volume", 0.92),
             theme=_safe_enum(AppTheme, raw.get("theme"), AppTheme.PURPLE),
             engine_mode=_safe_enum(EngineMode, raw.get("engine_mode"), EngineMode.PLAYER),
-            loop_track=raw.get("loop_track", True),
-            capture_device_name=raw.get("capture_device_name", ""),
-            output_device_name=raw.get("output_device_name", ""),
+            loop_track=_safe_bool(raw.get("loop_track"), True),
+            capture_device_name=str(raw.get("capture_device_name") or ""),
+            output_device_name=str(raw.get("output_device_name") or ""),
         ).sanitized()
     except Exception:
         return default_state()
@@ -65,28 +112,30 @@ def save_state(state: OmniFxState, path: Path | None = None) -> bool:
         payload = {
             "enabled": safe.enabled,
             "selected_preset": safe.selected_preset,
-            "bass_db": safe.bass_db,
-            "mid_db": safe.mid_db,
-            "treble_db": safe.treble_db,
+            "bass_db": round(safe.bass_db, 4),
+            "mid_db": round(safe.mid_db, 4),
+            "treble_db": round(safe.treble_db, 4),
             "surround_3d": safe.surround_3d,
             "eight_d": safe.eight_d,
-            "eight_d_rate": safe.eight_d_rate,
+            "eight_d_rate": round(safe.eight_d_rate, 4),
             "loudness_boost_mb": safe.loudness_boost_mb,
             "reverb_mode": safe.reverb_mode.name,
-            "reverb_amount": safe.reverb_amount,
-            "playback_speed": safe.playback_speed,
-            "master_volume": safe.master_volume,
+            "reverb_amount": round(safe.reverb_amount, 4),
+            "playback_speed": round(safe.playback_speed, 4),
+            "master_volume": round(safe.master_volume, 4),
             "theme": safe.theme.name,
             "engine_mode": safe.engine_mode.name,
             "loop_track": safe.loop_track,
             "capture_device_name": safe.capture_device_name,
             "output_device_name": safe.output_device_name,
         }
-        data = json.dumps(payload, indent=2)
+        data = json.dumps(payload, indent=2, allow_nan=False)
         fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp_name, target)
         except Exception:
             try:

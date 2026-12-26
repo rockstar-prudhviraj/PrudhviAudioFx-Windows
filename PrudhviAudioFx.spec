@@ -13,8 +13,10 @@ a = Analysis(
         ("assets/prudhviaudiofx.png", "assets"),
     ],
     hiddenimports=[
+        "logging.handlers",
         "pyaudiowpatch",
         "PySide6.QtMultimedia",
+        "PySide6.QtNetwork",
     ],
     hookspath=[],
     hooksconfig={},
@@ -63,7 +65,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name="PrudhviAudioFx-Windows-v1.0",
+    name="PrudhviAudioFx-Windows-v1.1",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -77,4 +79,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon="assets/prudhviaudiofx.ico",
+    version="assets/version_info.txt",
 )

@@ -1,3 +1,4 @@
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@
 #define GRAIN_MASK (GRAIN_SIZE - 1)
 #define NUM_COMBS 4
 #define NUM_SPECTRUM_BANDS 24
+#define DENORMAL_EPS 1.0e-20f
 
 typedef struct {
     int enabled;
@@ -59,6 +61,7 @@ typedef struct {
     float pitch_buf_r[GRAIN_SIZE];
     int pitch_write_idx;
     double pitch_phase;
+    int pitch_was_active;
 
     /* 4-comb damped stereo reverb (Schroeder / Freeverb primes) */
     int base_delays_l[NUM_COMBS];
@@ -71,6 +74,7 @@ typedef struct {
     int comb_idx_r[NUM_COMBS];
     float damp_store_l[NUM_COMBS];
     float damp_store_r[NUM_COMBS];
+    int reverb_was_active;
 
     /* 8D orbit phase */
     double orbit_phase;
@@ -91,6 +95,11 @@ static inline double finite_or_d(double v, double fallback) {
     return isfinite(v) ? v : fallback;
 }
 
+static inline float flush_denormal(float v) {
+    if (!isfinite(v)) return 0.0f;
+    return (fabsf(v) < DENORMAL_EPS) ? 0.0f : v;
+}
+
 static inline float clampf(float v, float lo, float hi) {
     if (!isfinite(v)) return 0.0f;
     if (v < lo) return lo;
@@ -105,26 +114,69 @@ static inline double clampd(double v, double lo, double hi) {
     return v;
 }
 
+static void clear_reverb_buffers(DspContext *ctx) {
+    for (int c = 0; c < NUM_COMBS; c++) {
+        if (ctx->comb_l[c]) {
+            memset(ctx->comb_l[c], 0, (size_t)ctx->max_delays_l[c] * sizeof(float));
+        }
+        if (ctx->comb_r[c]) {
+            memset(ctx->comb_r[c], 0, (size_t)ctx->max_delays_r[c] * sizeof(float));
+        }
+        ctx->comb_idx_l[c] = 0;
+        ctx->comb_idx_r[c] = 0;
+        ctx->damp_store_l[c] = 0.0f;
+        ctx->damp_store_r[c] = 0.0f;
+    }
+}
+
+static void clear_pitch_buffers(DspContext *ctx) {
+    memset(ctx->pitch_buf_l, 0, sizeof(ctx->pitch_buf_l));
+    memset(ctx->pitch_buf_r, 0, sizeof(ctx->pitch_buf_r));
+    ctx->pitch_write_idx = 0;
+    ctx->pitch_phase = 0.0;
+}
+
 static void biquad_identity(Biquad *bq) {
     bq->b0 = 1.0f; bq->b1 = 0.0f; bq->b2 = 0.0f;
     bq->a1 = 0.0f; bq->a2 = 0.0f;
     bq->z1_l = bq->z2_l = bq->z1_r = bq->z2_r = 0.0f;
 }
 
+static void biquad_assign_safe(Biquad *bq, double b0, double b1, double b2, double a0, double a1, double a2) {
+    if (!isfinite(a0) || fabs(a0) < 1.0e-9) {
+        biquad_identity(bq);
+        return;
+    }
+    float nb0 = (float)(b0 / a0);
+    float nb1 = (float)(b1 / a0);
+    float nb2 = (float)(b2 / a0);
+    float na1 = (float)(a1 / a0);
+    float na2 = (float)(a2 / a0);
+    if (!isfinite(nb0) || !isfinite(nb1) || !isfinite(nb2) || !isfinite(na1) || !isfinite(na2)) {
+        biquad_identity(bq);
+        return;
+    }
+    bq->b0 = nb0;
+    bq->b1 = nb1;
+    bq->b2 = nb2;
+    bq->a1 = na1;
+    bq->a2 = na2;
+}
+
 static void biquad_low_shelf(Biquad *bq, float sr, float freq, float gain_db, float slope) {
     double g = clampd(gain_db, -18.0, 18.0);
     if (fabs(g) < 0.01) {
-        bq->b0 = 1.0f; bq->b1 = 0.0f; bq->b2 = 0.0f;
-        bq->a1 = 0.0f; bq->a2 = 0.0f;
+        biquad_identity(bq);
         return;
     }
     double safe_sr = sr < 8000.0 ? 8000.0 : sr;
     double safe_freq = clampd(freq, 20.0, safe_sr * 0.45);
+    double safe_slope = clampd(slope, 0.1, 1.5);
     double A = pow(10.0, g / 40.0);
     double w0 = 2.0 * M_PI * safe_freq / safe_sr;
     double cosw = cos(w0);
     double sinw = sin(w0);
-    double inner = (A + 1.0 / A) * (1.0 / slope - 1.0) + 2.0;
+    double inner = (A + 1.0 / A) * (1.0 / safe_slope - 1.0) + 2.0;
     double alpha = sinw / 2.0 * sqrt(inner > 0.0 ? inner : 0.0);
     double two_sqrtA_alpha = 2.0 * sqrt(A) * alpha;
 
@@ -135,27 +187,23 @@ static void biquad_low_shelf(Biquad *bq, float sr, float freq, float gain_db, fl
     double a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosw);
     double a2 = (A + 1.0) + (A - 1.0) * cosw - two_sqrtA_alpha;
 
-    bq->b0 = (float)(b0 / a0);
-    bq->b1 = (float)(b1 / a0);
-    bq->b2 = (float)(b2 / a0);
-    bq->a1 = (float)(a1 / a0);
-    bq->a2 = (float)(a2 / a0);
+    biquad_assign_safe(bq, b0, b1, b2, a0, a1, a2);
 }
 
 static void biquad_high_shelf(Biquad *bq, float sr, float freq, float gain_db, float slope) {
     double g = clampd(gain_db, -18.0, 18.0);
     if (fabs(g) < 0.01) {
-        bq->b0 = 1.0f; bq->b1 = 0.0f; bq->b2 = 0.0f;
-        bq->a1 = 0.0f; bq->a2 = 0.0f;
+        biquad_identity(bq);
         return;
     }
     double safe_sr = sr < 8000.0 ? 8000.0 : sr;
     double safe_freq = clampd(freq, 20.0, safe_sr * 0.45);
+    double safe_slope = clampd(slope, 0.1, 1.5);
     double A = pow(10.0, g / 40.0);
     double w0 = 2.0 * M_PI * safe_freq / safe_sr;
     double cosw = cos(w0);
     double sinw = sin(w0);
-    double inner = (A + 1.0 / A) * (1.0 / slope - 1.0) + 2.0;
+    double inner = (A + 1.0 / A) * (1.0 / safe_slope - 1.0) + 2.0;
     double alpha = sinw / 2.0 * sqrt(inner > 0.0 ? inner : 0.0);
     double two_sqrtA_alpha = 2.0 * sqrt(A) * alpha;
 
@@ -166,27 +214,23 @@ static void biquad_high_shelf(Biquad *bq, float sr, float freq, float gain_db, f
     double a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cosw);
     double a2 = (A + 1.0) - (A - 1.0) * cosw - two_sqrtA_alpha;
 
-    bq->b0 = (float)(b0 / a0);
-    bq->b1 = (float)(b1 / a0);
-    bq->b2 = (float)(b2 / a0);
-    bq->a1 = (float)(a1 / a0);
-    bq->a2 = (float)(a2 / a0);
+    biquad_assign_safe(bq, b0, b1, b2, a0, a1, a2);
 }
 
 static void biquad_peaking(Biquad *bq, float sr, float freq, float gain_db, float q) {
     double g = clampd(gain_db, -18.0, 18.0);
     if (fabs(g) < 0.01) {
-        bq->b0 = 1.0f; bq->b1 = 0.0f; bq->b2 = 0.0f;
-        bq->a1 = 0.0f; bq->a2 = 0.0f;
+        biquad_identity(bq);
         return;
     }
     double safe_sr = sr < 8000.0 ? 8000.0 : sr;
     double safe_freq = clampd(freq, 20.0, safe_sr * 0.45);
+    double safe_q = clampd(q, 0.1, 10.0);
     double A = pow(10.0, g / 40.0);
     double w0 = 2.0 * M_PI * safe_freq / safe_sr;
     double cosw = cos(w0);
     double sinw = sin(w0);
-    double alpha = sinw / (2.0 * q);
+    double alpha = sinw / (2.0 * safe_q);
 
     double b0 = 1.0 + alpha * A;
     double b1 = -2.0 * cosw;
@@ -195,25 +239,37 @@ static void biquad_peaking(Biquad *bq, float sr, float freq, float gain_db, floa
     double a1 = -2.0 * cosw;
     double a2 = 1.0 - alpha / A;
 
-    bq->b0 = (float)(b0 / a0);
-    bq->b1 = (float)(b1 / a0);
-    bq->b2 = (float)(b2 / a0);
-    bq->a1 = (float)(a1 / a0);
-    bq->a2 = (float)(a2 / a0);
+    biquad_assign_safe(bq, b0, b1, b2, a0, a1, a2);
 }
 
 static inline void biquad_process_stereo(Biquad *bq, float *l, float *r) {
-    float xl = *l;
+    float xl = finite_or(*l, 0.0f);
     float yl = bq->b0 * xl + bq->z1_l;
-    bq->z1_l = bq->b1 * xl - bq->a1 * yl + bq->z2_l;
-    bq->z2_l = bq->b2 * xl - bq->a2 * yl;
-    *l = isfinite(yl) ? yl : 0.0f;
+    float z1l = bq->b1 * xl - bq->a1 * yl + bq->z2_l;
+    float z2l = bq->b2 * xl - bq->a2 * yl;
+    if (!isfinite(yl) || !isfinite(z1l) || !isfinite(z2l)) {
+        bq->z1_l = 0.0f;
+        bq->z2_l = 0.0f;
+        *l = 0.0f;
+    } else {
+        bq->z1_l = flush_denormal(z1l);
+        bq->z2_l = flush_denormal(z2l);
+        *l = yl;
+    }
 
-    float xr = *r;
+    float xr = finite_or(*r, 0.0f);
     float yr = bq->b0 * xr + bq->z1_r;
-    bq->z1_r = bq->b1 * xr - bq->a1 * yr + bq->z2_r;
-    bq->z2_r = bq->b2 * xr - bq->a2 * yr;
-    *r = isfinite(yr) ? yr : 0.0f;
+    float z1r = bq->b1 * xr - bq->a1 * yr + bq->z2_r;
+    float z2r = bq->b2 * xr - bq->a2 * yr;
+    if (!isfinite(yr) || !isfinite(z1r) || !isfinite(z2r)) {
+        bq->z1_r = 0.0f;
+        bq->z2_r = 0.0f;
+        *r = 0.0f;
+    } else {
+        bq->z1_r = flush_denormal(z1r);
+        bq->z2_r = flush_denormal(z2r);
+        *r = yr;
+    }
 }
 
 static inline float read_interpolated(const float *buf, int write_idx, double delay_samples) {
@@ -222,8 +278,10 @@ static inline float read_interpolated(const float *buf, int write_idx, double de
     if (pos < 0.0) pos += (double)GRAIN_SIZE;
     int i0 = ((int)pos) & GRAIN_MASK;
     int i1 = (i0 + 1) & GRAIN_MASK;
-    float frac = (float)(pos - (double)((int)pos));
-    return buf[i0] + (buf[i1] - buf[i0]) * frac;
+    float frac = (float)(pos - floor(pos));
+    float s0 = finite_or(buf[i0], 0.0f);
+    float s1 = finite_or(buf[i1], 0.0f);
+    return s0 + (s1 - s0) * frac;
 }
 
 static void update_eq_if_needed(DspContext *ctx, float bass_db, float mid_db, float treble_db) {
@@ -244,13 +302,13 @@ static void update_eq_if_needed(DspContext *ctx, float bass_db, float mid_db, fl
 /* Soft-clipping limiter to keep loudness/bass boosts punchy and distortion-free */
 static inline float soft_limit(float x) {
     if (!isfinite(x)) return 0.0f;
+    float out = x;
     if (x > 0.92f) {
-        return 0.92f + 0.075f * tanhf((x - 0.92f) * 8.0f);
+        out = 0.92f + 0.075f * tanhf((x - 0.92f) * 8.0f);
+    } else if (x < -0.92f) {
+        out = -0.92f + 0.075f * tanhf((x + 0.92f) * 8.0f);
     }
-    if (x < -0.92f) {
-        return -0.92f + 0.075f * tanhf((x + 0.92f) * 8.0f);
-    }
-    return x;
+    return clampf(out, -0.995f, 0.995f);
 }
 
 DSP_EXPORT DspContext *dsp_create(int sample_rate) {
@@ -298,24 +356,17 @@ DSP_EXPORT DspContext *dsp_create(int sample_rate) {
 
 DSP_EXPORT void dsp_reset(DspContext *ctx) {
     if (!ctx) return;
-    memset(ctx->pitch_buf_l, 0, sizeof(ctx->pitch_buf_l));
-    memset(ctx->pitch_buf_r, 0, sizeof(ctx->pitch_buf_r));
-    ctx->pitch_write_idx = 0;
-    ctx->pitch_phase = 0.0;
+    clear_pitch_buffers(ctx);
+    ctx->pitch_was_active = 0;
     ctx->orbit_phase = 0.0;
 
     ctx->eq_low.z1_l = ctx->eq_low.z2_l = ctx->eq_low.z1_r = ctx->eq_low.z2_r = 0.0f;
     ctx->eq_mid.z1_l = ctx->eq_mid.z2_l = ctx->eq_mid.z1_r = ctx->eq_mid.z2_r = 0.0f;
     ctx->eq_high.z1_l = ctx->eq_high.z2_l = ctx->eq_high.z1_r = ctx->eq_high.z2_r = 0.0f;
 
-    for (int c = 0; c < NUM_COMBS; c++) {
-        if (ctx->comb_l[c]) memset(ctx->comb_l[c], 0, (size_t)ctx->max_delays_l[c] * sizeof(float));
-        if (ctx->comb_r[c]) memset(ctx->comb_r[c], 0, (size_t)ctx->max_delays_r[c] * sizeof(float));
-        ctx->comb_idx_l[c] = 0;
-        ctx->comb_idx_r[c] = 0;
-        ctx->damp_store_l[c] = 0.0f;
-        ctx->damp_store_r[c] = 0.0f;
-    }
+    clear_reverb_buffers(ctx);
+    ctx->reverb_was_active = 0;
+
     memset(ctx->band_lp_state, 0, sizeof(ctx->band_lp_state));
     memset(ctx->band_peaks, 0, sizeof(ctx->band_peaks));
     ctx->rms_left = 0.0f;
@@ -338,7 +389,7 @@ DSP_EXPORT void dsp_process_stereo_f32(
     int frames,
     const DspParams *params
 ) {
-    if (!ctx || !interleaved || !params || frames <= 0) return;
+    if (!ctx || !interleaved || !params || frames <= 0 || frames > (INT_MAX / 2)) return;
 
     const int enabled = params->enabled;
     const float bass_db = clampf(params->bass_db, -12.0f, 15.0f);
@@ -364,6 +415,17 @@ DSP_EXPORT void dsp_process_stereo_f32(
     const int eight_d_active = enabled && (eight_d != 0);
     const float loud_gain = (enabled && loudness_mb > 0) ? powf(10.0f, (float)loudness_mb / 2000.0f) : 1.0f;
 
+    /* Flush stale delay buffers when effects toggle on/off so old audio never pops back in */
+    if (!pitch_active && ctx->pitch_was_active) {
+        clear_pitch_buffers(ctx);
+    }
+    ctx->pitch_was_active = pitch_active;
+
+    if (!reverb_active && ctx->reverb_was_active) {
+        clear_reverb_buffers(ctx);
+    }
+    ctx->reverb_was_active = reverb_active;
+
     const double dp = pitch_active ? (1.0 - (double)speed) / (double)GRAIN_SIZE : 0.0;
     const double orbit_step = eight_d_active
         ? (2.0 * M_PI * (double)eight_d_rate) / (double)ctx->sample_rate
@@ -372,6 +434,11 @@ DSP_EXPORT void dsp_process_stereo_f32(
 
     if (enabled) {
         update_eq_if_needed(ctx, bass_db, mid_db, treble_db);
+    } else {
+        /* Keep biquad states clean during bypass so re-enabling doesn't thump */
+        ctx->eq_low.z1_l = ctx->eq_low.z2_l = ctx->eq_low.z1_r = ctx->eq_low.z2_r = 0.0f;
+        ctx->eq_mid.z1_l = ctx->eq_mid.z2_l = ctx->eq_mid.z1_r = ctx->eq_mid.z2_r = 0.0f;
+        ctx->eq_high.z1_l = ctx->eq_high.z2_l = ctx->eq_high.z1_r = ctx->eq_high.z2_r = 0.0f;
     }
 
     int comb_len_l[NUM_COMBS];
@@ -391,7 +458,6 @@ DSP_EXPORT void dsp_process_stereo_f32(
     double sum_sq_r = 0.0;
     float block_peak = 0.0f;
 
-    /* Logarithmic cutoff coefficients for real-time 24-bar spectrum envelope */
     float band_accum[NUM_SPECTRUM_BANDS];
     memset(band_accum, 0, sizeof(band_accum));
     float prev_lp = 0.0f;
@@ -414,8 +480,8 @@ DSP_EXPORT void dsp_process_stereo_f32(
 
             /* 3) Hann-windowed dual-tap pitch/speed shifter (Slowed + Reverb & Nightcore) */
             if (pitch_active) {
-                ctx->pitch_buf_l[ctx->pitch_write_idx] = left;
-                ctx->pitch_buf_r[ctx->pitch_write_idx] = right;
+                ctx->pitch_buf_l[ctx->pitch_write_idx] = finite_or(left, 0.0f);
+                ctx->pitch_buf_r[ctx->pitch_write_idx] = finite_or(right, 0.0f);
 
                 double p1 = clampd(ctx->pitch_phase, 0.0, 0.999999);
                 double p2 = (p1 + 0.5 >= 1.0) ? (p1 - 0.5) : (p1 + 0.5);
@@ -439,26 +505,32 @@ DSP_EXPORT void dsp_process_stereo_f32(
                 if (ctx->pitch_phase < 0.0) ctx->pitch_phase += 1.0;
             }
 
-            /* 4) 4-comb damped stereo reverb */
+            /* 4) 4-comb damped stereo reverb (denormal- & NaN-poison-proof) */
             if (reverb_active) {
                 float acc_l = 0.0f;
                 float acc_r = 0.0f;
-                float in_l = left * 0.28f;
-                float in_r = right * 0.28f;
+                float in_l = finite_or(left, 0.0f) * 0.28f;
+                float in_r = finite_or(right, 0.0f) * 0.28f;
 
                 for (int c = 0; c < NUM_COMBS; c++) {
-                    int idx_l = ctx->comb_idx_l[c] % comb_len_l[c];
-                    float out_l = ctx->comb_l[c][idx_l];
-                    ctx->damp_store_l[c] = out_l * damp2 + ctx->damp_store_l[c] * damp1;
-                    ctx->comb_l[c][idx_l] = in_l + ctx->damp_store_l[c] * feedback;
-                    ctx->comb_idx_l[c] = (idx_l + 1) % comb_len_l[c];
+                    int idx_l = ctx->comb_idx_l[c];
+                    if (idx_l < 0 || idx_l >= comb_len_l[c]) idx_l = 0;
+                    float out_l = flush_denormal(ctx->comb_l[c][idx_l]);
+                    float ds_l = flush_denormal(out_l * damp2 + ctx->damp_store_l[c] * damp1);
+                    ctx->damp_store_l[c] = ds_l;
+                    ctx->comb_l[c][idx_l] = flush_denormal(in_l + ds_l * feedback);
+                    idx_l++;
+                    ctx->comb_idx_l[c] = (idx_l >= comb_len_l[c]) ? 0 : idx_l;
                     acc_l += out_l;
 
-                    int idx_r = ctx->comb_idx_r[c] % comb_len_r[c];
-                    float out_r = ctx->comb_r[c][idx_r];
-                    ctx->damp_store_r[c] = out_r * damp2 + ctx->damp_store_r[c] * damp1;
-                    ctx->comb_r[c][idx_r] = in_r + ctx->damp_store_r[c] * feedback;
-                    ctx->comb_idx_r[c] = (idx_r + 1) % comb_len_r[c];
+                    int idx_r = ctx->comb_idx_r[c];
+                    if (idx_r < 0 || idx_r >= comb_len_r[c]) idx_r = 0;
+                    float out_r = flush_denormal(ctx->comb_r[c][idx_r]);
+                    float ds_r = flush_denormal(out_r * damp2 + ctx->damp_store_r[c] * damp1);
+                    ctx->damp_store_r[c] = ds_r;
+                    ctx->comb_r[c][idx_r] = flush_denormal(in_r + ds_r * feedback);
+                    idx_r++;
+                    ctx->comb_idx_r[c] = (idx_r >= comb_len_r[c]) ? 0 : idx_r;
                     acc_r += out_r;
                 }
 
@@ -506,9 +578,10 @@ DSP_EXPORT void dsp_process_stereo_f32(
             for (int b = 0; b < NUM_SPECTRUM_BANDS; b++) {
                 float alpha = 0.008f + (float)(b * b) * 0.0014f;
                 if (alpha > 0.85f) alpha = 0.85f;
-                ctx->band_lp_state[b] += alpha * (mono - ctx->band_lp_state[b]);
-                float band_val = fabsf(ctx->band_lp_state[b] - prev_lp);
-                prev_lp = ctx->band_lp_state[b];
+                float s = flush_denormal(ctx->band_lp_state[b] + alpha * (mono - ctx->band_lp_state[b]));
+                ctx->band_lp_state[b] = s;
+                float band_val = fabsf(s - prev_lp);
+                prev_lp = s;
                 if (band_val > band_accum[b]) band_accum[b] = band_val;
             }
         }
@@ -517,17 +590,17 @@ DSP_EXPORT void dsp_process_stereo_f32(
     float inv_n = 1.0f / (float)frames;
     float rms_l = (float)sqrt(sum_sq_l * inv_n);
     float rms_r = (float)sqrt(sum_sq_r * inv_n);
-    ctx->rms_left = ctx->rms_left * 0.55f + rms_l * 0.45f;
-    ctx->rms_right = ctx->rms_right * 0.55f + rms_r * 0.45f;
-    ctx->peak_level = block_peak > ctx->peak_level ? block_peak : ctx->peak_level * 0.85f;
+    ctx->rms_left = flush_denormal(ctx->rms_left * 0.55f + rms_l * 0.45f);
+    ctx->rms_right = flush_denormal(ctx->rms_right * 0.55f + rms_r * 0.45f);
+    ctx->peak_level = flush_denormal(block_peak > ctx->peak_level ? block_peak : ctx->peak_level * 0.85f);
 
     for (int b = 0; b < NUM_SPECTRUM_BANDS; b++) {
         float gain = 1.6f + (float)b * 0.09f;
         float target = clampf(band_accum[b] * gain, 0.0f, 1.0f);
         if (target > ctx->band_peaks[b]) {
-            ctx->band_peaks[b] = ctx->band_peaks[b] * 0.35f + target * 0.65f;
+            ctx->band_peaks[b] = flush_denormal(ctx->band_peaks[b] * 0.35f + target * 0.65f);
         } else {
-            ctx->band_peaks[b] = ctx->band_peaks[b] * 0.80f + target * 0.20f;
+            ctx->band_peaks[b] = flush_denormal(ctx->band_peaks[b] * 0.80f + target * 0.20f);
         }
     }
 }

@@ -112,7 +112,6 @@ class GlowPowerButton(QWidget):
 class SpectrumVisualizer(QWidget):
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
-        self._bands: List[float] = [0.0] * 24
         self._display: List[float] = [0.08] * 24
         self._theme = AppTheme.PURPLE
         self._active = True
@@ -201,9 +200,8 @@ class EqCurveWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = float(self.width()), float(self.height())
         pad_x, pad_top, pad_bot = 26.0, 18.0, 26.0
-        plot_w = w - pad_x * 2
-        plot_h = h - pad_top - pad_bot
-        mid_y = pad_top + plot_h * 0.52
+        plot_w = max(10.0, w - pad_x * 2)
+        plot_h = max(10.0, h - pad_top - pad_bot)
 
         # Subtle background card
         p.setBrush(_qcol("#0B0E1A"))
@@ -307,8 +305,10 @@ class SpatialRadarWidget(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         w, h = float(self.width()), float(self.height())
+        if w < 10.0 or h < 10.0:
+            return
         cx, cy = w / 2.0, h / 2.0
-        max_r = min(w, h) * 0.41
+        max_r = max(10.0, min(w, h) * 0.41)
 
         # Ambient background
         bg = QRadialGradient(cx, cy, max_r * 1.25)
@@ -487,10 +487,14 @@ class LabeledSlider(QWidget):
 
     def _on_raw(self, raw: int) -> None:
         val = self._min + raw * self._step
+        if abs(val) < 1e-6:
+            val = 0.0
         self._value.setText(self._fmt(val))
         self.value_changed.emit(val)
 
     def set_value(self, val: float) -> None:
+        if abs(val) < 1e-6:
+            val = 0.0
         self._slider.blockSignals(True)
         raw = int(round((val - self._min) / self._step))
         self._slider.setValue(max(self._slider.minimum(), min(self._slider.maximum(), raw)))
