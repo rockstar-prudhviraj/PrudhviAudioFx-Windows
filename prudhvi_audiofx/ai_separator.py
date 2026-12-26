@@ -84,7 +84,7 @@ def ensure_model_downloaded(
         try:
             if progress_cb:
                 progress_cb(2, "Downloading AI Stem Model (66 MB, one-time)...")
-            req = urllib.request.Request(url, headers={"User-Agent": "PrudhviAudioFx/1.1"})
+            req = urllib.request.Request(url, headers={"User-Agent": "PrudhviAudioFx/1.2"})
             with urllib.request.urlopen(req, timeout=45) as resp:
                 total = int(resp.headers.get("Content-Length", "0") or 0)
                 done = 0
