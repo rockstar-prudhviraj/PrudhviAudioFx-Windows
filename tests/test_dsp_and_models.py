@@ -686,24 +686,43 @@ class TestLiveAiStreaming(unittest.TestCase):
         rb.clear()
         self.assertEqual(len(rb), 0)
 
-    def test_live_ai_buffering_separation_silence_skip_and_stem_switch(self):
+    def test_streaming_resampler_zero_drift(self):
+        from prudhvi_audiofx.live_ai import _StreamingResampler
+
+        sr_in, sr_out = 48000, 44100
+        n = sr_in * 5  # 5 seconds @ 48 kHz
+        t = np.arange(n, dtype=np.float32) / sr_in
+        sig = np.sin(2.0 * math.pi * 440.0 * t).astype(np.float32)
+        stereo = np.stack([sig, sig], axis=1)
+
+        rs = _StreamingResampler(sr_in, sr_out)
+        chunks = [rs.process(stereo[i : i + 1024]) for i in range(0, n, 1024)]
+        out = np.concatenate(chunks, axis=0)
+        expected_len = int(round(n * sr_out / sr_in))
+        self.assertLessEqual(abs(out.shape[0] - expected_len), 2)
+        # Ensure zero block-boundary phase jumps/clicks
+        max_jump = float(np.max(np.abs(np.diff(out[:, 0]))))
+        expected_jump = 2.0 * math.pi * 440.0 / sr_out
+        self.assertLess(max_jump, expected_jump * 1.15)
+
+    def test_live_ai_buffering_separation_silence_skip_flush_and_stem_switch(self):
         from prudhvi_audiofx.ai_separator import CHUNK_SIZE
-        from prudhvi_audiofx.live_ai import LiveAiSeparator
+        from prudhvi_audiofx.live_ai import HOP_FRAMES, LiveAiSeparator
 
         calls = {"n": 0}
 
         def fake_infer(chunk_2xN: np.ndarray) -> np.ndarray:
             calls["n"] += 1
-            # Return 25% of mix as "instrumental", so 75% becomes "vocal"
             return (chunk_2xN * 0.25).astype(np.float32)
 
         tags: list[str] = []
         live = LiveAiSeparator(
             status_cb=lambda tag, _msg: tags.append(tag),
             infer_fn=fake_infer,
+            prebuffer_inflight_sec=0.0,
         )
         try:
-            # Feed silence first -> silence fast-path must skip infer_fn completely
+            # Feed silence first -> silence fast-path skips infer_fn completely
             sil_block = np.zeros((4096, 2), dtype=np.float32)
             pushed = 0
             while pushed < CHUNK_SIZE + 16384:
@@ -711,38 +730,34 @@ class TestLiveAiStreaming(unittest.TestCase):
                 self.assertEqual(out.shape, sil_block.shape)
                 pushed += sil_block.shape[0]
             deadline = time.time() + 2.0
-            while time.time() < deadline:
-                with live._lock:
-                    if len(live._inst_ring) >= 16384:
-                        break
+            while live.chunks_processed < 1 and time.time() < deadline:
                 time.sleep(0.01)
             self.assertEqual(calls["n"], 0, "Silence fast-path should skip inference")
 
-            # Reset and feed real 48 kHz tone -> first chunk buffers (fallback STFT), then switches to AI Live
+            # Reset and feed 48 kHz tone: chunk #1 + chunk #2 fill overlap-add cushion
             live.reset()
             blk = np.full((8192, 2), 0.4, dtype=np.float32)
-            # Early block before a full chunk arrives must return used_ai=False cleanly
             out0, used0, tag0 = live.process_block(blk, 48000, AudioFocus.INSTRUMENTS_ONLY)
             self.assertFalse(used0)
             self.assertEqual(tag0, "ai_buffering")
             np.testing.assert_allclose(out0, blk)
 
-            # Push slightly over 1 full 44.1k chunk worth of 48k audio
-            need_48k = int(CHUNK_SIZE * 48000 / 44100) + 16384
+            need_48k = int((CHUNK_SIZE + HOP_FRAMES) * 48000 / 44100) + 16384
             sent = blk.shape[0]
             while sent < need_48k:
                 live.process_block(blk, 48000, AudioFocus.INSTRUMENTS_ONLY)
                 sent += blk.shape[0]
 
             deadline = time.time() + 3.0
-            while live.chunks_processed < 1 and time.time() < deadline:
+            while live.chunks_processed < 2 and time.time() < deadline:
                 time.sleep(0.02)
-            self.assertGreaterEqual(live.chunks_processed, 1)
+            self.assertGreaterEqual(live.chunks_processed, 2)
 
             # Pull INSTRUMENTS_ONLY (~0.25 * 0.4 = 0.10)
             inst_out, used_i, tag_i = live.process_block(blk, 48000, AudioFocus.INSTRUMENTS_ONLY)
             self.assertTrue(used_i)
             self.assertEqual(tag_i, "ai_live")
+            self.assertEqual(inst_out.shape, blk.shape)
             self.assertAlmostEqual(float(np.mean(inst_out[2000:])), 0.10, delta=0.02)
 
             # Switch instantly to VOICE_ONLY (~0.75 * 0.4 = 0.30)
@@ -755,6 +770,14 @@ class TestLiveAiStreaming(unittest.TestCase):
             mus_out, used_m, _ = live.process_block(blk, 48000, AudioFocus.MUSIC_ONLY)
             self.assertTrue(used_m)
             self.assertAlmostEqual(float(np.mean(mus_out[2000:])), 0.10, delta=0.02)
+            self.assertEqual(live.underrun_count, 0)
+
+            # Sustained silence (>2.0s) auto-flushes stale buffers (prevents ghost playback after Pause)
+            live.on_input_silence(2.5)
+            self.assertEqual(live.chunks_processed, 0)
+            _, used_after, tag_after = live.process_block(blk, 48000, AudioFocus.INSTRUMENTS_ONLY)
+            self.assertFalse(used_after)
+            self.assertEqual(tag_after, "ai_buffering")
         finally:
             live.shutdown()
             live.shutdown()  # idempotent double shutdown
@@ -769,7 +792,6 @@ class TestLiveAiStreaming(unittest.TestCase):
         live = LiveAiSeparator(infer_fn=boom)
         try:
             blk = np.full((CHUNK_SIZE, 2), 0.3, dtype=np.float32)
-            # Push enough chunks to trigger 3 consecutive errors -> automatic cooldown
             for _ in range(4):
                 live.process_block(blk, 44100, AudioFocus.VOICE_ONLY)
                 time.sleep(0.35)

@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(64--bit)-0284C7?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/AI%20Live-UVR--MDX--NET%20All%20Apps-DB2777?style=for-the-badge" alt="AI Live UVR-MDX-NET" />
   <img src="https://img.shields.io/badge/Signed-Authenticode%20SHA--256%20%2B%20RFC3161-2563EB?style=for-the-badge" alt="Authenticode Signed" />
-  <img src="https://img.shields.io/badge/Tests-31%2F31%20Passed-22C55E?style=for-the-badge" alt="31/31 Tests Passed" />
+  <img src="https://img.shields.io/badge/Tests-32%2F32%20Passed-22C55E?style=for-the-badge" alt="32/32 Tests Passed" />
 </p>
 
 <p align="center">
@@ -64,7 +64,7 @@ Both `PrudhviAudioFx-Windows-v1.1.exe` and the bundled `native/prudhvi_dsp.dll` 
 
 | Field | Value |
 | --- | --- |
-| **EXE SHA-256** | `597324835D4D7B4005CB25467C6CAFF5A422260BDE18E05E715DE3F940F4AB3A` |
+| **EXE SHA-256** | `C2BC10FA92D62ABA85386A1C84A98370447A5DB41FB6EB8CB23A56E0A163AE5C` |
 | **Signer Subject** | `CN=Prudhviraj (PrudhviAudioFx Self-Signed), O=Prudhviraj, C=IN` |
 | **Cert Thumbprint** | `7B7C9D92BF0B527CADCED367E9DC9B202E364E0F` |
 | **Valid Until** | `2029-12-26` |
@@ -81,12 +81,15 @@ PrudhviAudioFx v1.1 combines **two engines** so **Only Music / Only Instruments 
 
 1. **`LiveAiSeparator` (Real Neural AI on ALL Live Apps)** — `prudhvi_audiofx/live_ai.py`
    - Runs **`UVR-MDX-NET-Inst_HQ_3.onnx`** via bundled `onnxruntime` CPU directly on live WASAPI loopback audio from **Spotify, YouTube, Chrome, VLC, Discord, games, and every other Windows app**.
-   - Enabled by default (`AI Live: ON`). Caches both `instrumental` and `vocal` stems so switching between **Only Music / Only Instruments / Only Voice** takes **0 ms**.
+   - **0.74s (12.5%) sliding overlap-add crossfade** removes MDX chunk-edge artifacts and vocal bleed across chunk boundaries (`seam jump 0.0085`).
+   - **Zero-drift streaming resampler** (4-channel locked `[inst, voc]` queue) guarantees **0-sample drift** across hours of continuous 48 ↔ 44.1 kHz playback.
+   - **Pre-buffered cushion (~11s studio buffer, +2.5s steady-state margin)** prevents underruns/time-jumps, and **2.0s silence auto-flush** clears stale buffers when you pause or switch tracks.
+   - Enabled by default (`AI Live: ON`). Caches both `instrumental` and `vocal` stems so switching between **Only Music / Only Instruments / Only Voice** takes **0 ms** with zero clicks.
    - Full FX chain (EQ, Bass Boost, 3D Surround, 8D Orbit, Reverb, Loudness, Master Volume) runs cleanly *after* AI separation with zero double-filtering.
-   - **Auto-downloaded on first run** (`63.66 MB`, SHA-256 verified) to `%APPDATA%\PrudhviAudioFx\models\UVR-MDX-NET-Inst_HQ_3.onnx` (not bloated into the EXE or git repo).
+   - **Auto-downloaded on first run** (`63.67 MiB` / `66.8 MB`, SHA-256 verified) to `%APPDATA%\PrudhviAudioFx\models\UVR-MDX-NET-Inst_HQ_3.onnx` (not bloated into the EXE or git repo).
 2. **Instant Low-Latency 2048-pt Hann STFT Fallback** — `native/prudhvi_dsp.c`
    - 75%-overlap spectral panning mask in pure C (`-36.5 dB` to `-41.9 dB` dry separation).
-   - Runs automatically during the ~6s initial AI buffer warmup, when `AI Live: OFF` is toggled for low-latency gaming/movies (~45 ms), or as a seamless fallback if ONNX ever encounters an error.
+   - Runs automatically during the ~11s initial AI studio buffer warmup, when `AI Live: OFF` is toggled for low-latency gaming/movies (~45 ms), or as a seamless fallback if ONNX ever encounters an error.
 3. **Studio Player Offline AI (`✨ AI Separate`)** — `prudhvi_audiofx/ai_separator.py`
    - One-click neural separation on any loaded MP3 / WAV / FLAC / M4A / OGG track with live progress bar, instant stem switching, and AI-stem **Export WAV**.
 
@@ -100,7 +103,7 @@ Built specifically to run cleanly for **months** without leaks, crashes, or stuc
 - **Exception, Thread & Qt Guards:** Captures unhandled Python main/thread exceptions (`sys.excepthook`, `threading.excepthook`) and Qt messages (`qInstallMessageHandler`), displays a safe recovery dialog, and logs cleanly.
 - **Crash-Loop Safe Mode (`crash_state.json`):** Detects rapid crashes within `15s` of launch and automatically resets startup to safe defaults (**Studio Player / Full Mix / AI Live OFF**) so the app never gets stuck in a crash loop.
 - **Triple-Safety Audio Restore:** `atexit` hook + exception hooks + startup recovery journal (`restore_audio.json`) guarantee your real headphones/speakers are automatically restored even after a crash or power cut.
-- **Fixed Bounded Memory & Silence Skip:** Fixed-capacity NumPy ring buffers (`~17.8s` cap) prevent RAM growth; silent/paused audio automatically skips ONNX inference for near-zero idle CPU and heat.
+- **Fixed Bounded Memory & Silence Skip:** Fixed-capacity NumPy ring buffers (`~21s` cap) prevent RAM growth; silent/paused audio automatically skips ONNX inference and auto-flushes stale audio after `2.0s`.
 - **3-Strike AI Cooldown:** If ONNX hits 3 consecutive errors, it cools down safely for `15s` and falls back seamlessly to live 2048-pt STFT.
 - **Hardware & Format Resilience:** Output stream auto-fallback (`48000 Hz` → native rate, `float32 → int16`, `native → 2ch → 1ch`), hot-plug `PyAudio()` refresh, negative `get_read_available()` error counting, and re-entrant `restart_capture()` guard.
 
@@ -127,8 +130,9 @@ Built specifically to run cleanly for **months** without leaks, crashes, or stuc
 ## Verification
 
 - **Native C Compilation (`prudhvi_dsp.c` + `prudhvi_route.c`):** `gcc -O3 -shared -Wall -Wextra -Werror` — **0 warnings, 0 errors**.
-- **Unit, DSP, Live AI & Anti-Crash Suite:** `python -m unittest discover -s tests -v` — **`31 / 31` passed**.
-- **Real 48 kHz Live AI Streaming (`UVR-MDX-NET-Inst_HQ_3.onnx`):** `RTF = 0.532` (~2× faster than real time), `inst/mix = 0.9968`, `voc/mix = 0.0098` (`-40.1 dB` bleed).
+- **Unit, DSP, Live AI & Anti-Crash Suite:** `python -m unittest discover -s tests -v` — **`32 / 32` passed**.
+- **Real 48 kHz Multi-Chunk Live AI Streaming (`UVR-MDX-NET-Inst_HQ_3.onnx`):** `0` underruns, **`0`-sample drift**, `inst_corr = 0.9998`, `voc_bleed = 0.0005` (`-65.8 dB`), overlap `seam jump = 0.0085` (smoother than input `0.0093`), `RTF = 0.681`.
+- **Frozen-EXE `--self-test-ai` (real bundled `onnxruntime`):** `ok: true`, `infer_sec = 3.54s` (`RTF = 0.598`), `inst_corr = 0.99992`, `voc_corr = 0.99973`, `cross_bleed = 0.00167`.
 - **2048-pt STFT Live Fallback:** `Only Voice` (`side -36.5 dB`, `sub -38.3 dB`), `Only Instruments` (`center -41.9 dB`), `Only Music` (`center -26.9 dB`).
 - **Signed Standalone EXE Smoke Test:** Verified `VERSIONINFO 1.1.0.0`, GUI title `PrudhviAudioFx v1.1 — Windows Edition — Final`, `crash_state.json` active heartbeat & clean removal, 2nd-instance IPC exit `0`, graceful close, `REMAINING_PROCS=0`, `JOURNAL_EXISTS=False`, and `0` bytes written to `crash.log`.
 

@@ -1168,10 +1168,13 @@ class AudioEngine(QObject):
                         consecutive_avail_errors = 0
 
                         if avail == 0:
-                            # Smoothly fade reverb tail & spectrum meters during silence without blocking stop_evt!
+                            # Notify Live AI of sustained silence so paused tracks auto-flush instead of ghost-playing
                             if time.monotonic() - last_audio_ts > 0.06:
+                                cur_sil_state = self.get_state()
+                                if cur_sil_state.enabled and cur_sil_state.live_ai_enabled and cur_sil_state.focus_mode != AudioFocus.FULL:
+                                    self._live_ai.on_input_silence(0.015)
                                 work = silent_block.copy()
-                                capture_dsp.process_in_place(work, self.get_state())
+                                capture_dsp.process_in_place(work, cur_sil_state)
                                 meters = capture_dsp.get_meters()
                                 self._meter_snapshot = meters
                                 if meters.peak > 1e-4:

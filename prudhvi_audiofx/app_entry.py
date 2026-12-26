@@ -274,8 +274,82 @@ def _show_fatal_dialog(exc: Exception) -> None:
         pass
 
 
+def _run_ai_self_test() -> int:
+    """Hidden CLI diagnostic (--self-test-ai): proves ONNX + UVR-MDX-NET run inside the frozen EXE."""
+    import math
+    import numpy as np
+
+    from .ai_separator import CHUNK_SIZE, MODEL_SR, ORT_AVAILABLE, is_model_ready, model_path, separate_stems
+    from .live_ai import LiveAiSeparator
+
+    report: dict[str, object] = {
+        "version": APP_VERSION,
+        "ort_available": ORT_AVAILABLE,
+        "model_ready": is_model_ready(),
+        "model_path": str(model_path()),
+        "ok": False,
+    }
+    try:
+        sr = MODEL_SR
+        n = CHUNK_SIZE
+        t = np.arange(n, dtype=np.float32) / sr
+        f0 = 280.0 + 18.0 * np.sin(2.0 * math.pi * 5.5 * t)
+        ph = np.cumsum(2.0 * math.pi * f0 / sr).astype(np.float32)
+        voc_m = (0.5 + 0.5 * np.sin(2.0 * math.pi * 1.2 * t)).astype(np.float32) * (
+            0.18 * np.sin(ph) + 0.12 * np.sin(2.0 * ph) + 0.08 * np.sin(3.0 * ph)
+        )
+        vocal = np.stack([voc_m, voc_m], axis=1).astype(np.float32)
+        bass = 0.20 * np.sin(2.0 * math.pi * 80.0 * t)
+        inst_ref = np.stack(
+            [
+                bass + 0.14 * np.sin(2.0 * math.pi * 220.0 * t) + 0.10 * np.sin(2.0 * math.pi * 329.63 * t),
+                bass + 0.14 * np.sin(2.0 * math.pi * 221.5 * t) + 0.10 * np.sin(2.0 * math.pi * 440.0 * t),
+            ],
+            axis=1,
+        ).astype(np.float32)
+        mix = (vocal + inst_ref).astype(np.float32)
+
+        t0 = time.perf_counter()
+        inst_hat, voc_hat = separate_stems(mix, sr)
+        dt = time.perf_counter() - t0
+
+        def _corr(a: np.ndarray, b: np.ndarray) -> float:
+            af, bf = a.ravel(), b.ravel()
+            return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1.0e-12))
+
+        ic = _corr(inst_hat, inst_ref)
+        vc = _corr(voc_hat, vocal)
+        bleed = _corr(voc_hat, inst_ref)
+
+        # Also prove LiveAiSeparator instantiates & imports cleanly
+        live = LiveAiSeparator()
+        live_avail = live.is_available
+        live.shutdown()
+
+        report.update(
+            {
+                "infer_sec": round(dt, 3),
+                "rtf": round(dt / (n / float(sr)), 3),
+                "inst_corr": round(ic, 5),
+                "voc_corr": round(vc, 5),
+                "cross_bleed_corr": round(bleed, 5),
+                "live_ai_available": live_avail,
+                "ok": bool(live_avail and ic > 0.99 and vc > 0.99 and abs(bleed) < 0.05),
+            }
+        )
+    except Exception as exc:
+        report["error"] = str(exc)
+
+    out_file = config_dir() / "self_test_ai.json"
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    out_file.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return 0 if report.get("ok") else 1
+
+
 def main() -> int:
     setup_logging()
+    if "--self-test-ai" in sys.argv:
+        return _run_ai_self_test()
     _enable_faulthandler()
     _install_exception_hooks()
     _install_qt_message_handler()

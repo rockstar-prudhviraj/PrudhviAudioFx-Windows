@@ -319,8 +319,8 @@ class StudioWindow(QMainWindow):
         self._btn_live_ai.setCursor(Qt.CursorShape.PointingHandCursor)
         self._btn_live_ai.setFixedHeight(22)
         self._btn_live_ai.setToolTip(
-            "When ON, real UVR-MDX-NET AI separates vocals/instruments on ALL live apps (Spotify, YouTube, Chrome, etc., ~6s buffer).\n"
-            "When OFF, instant low-latency 2048-pt STFT is used (~45ms delay, great for gaming/movies)."
+            "ON: Studio UVR-MDX-NET neural AI on ALL live apps (Spotify, YouTube, Chrome — 0.74s overlap, ~11s glitch-free buffer).\n"
+            "OFF: Instant low-latency 2048-pt STFT (~45 ms delay — best for gaming, calls, and lip-synced video)."
         )
         self._btn_live_ai.clicked.connect(self._toggle_live_ai)
         eyebrow_row.addWidget(self._btn_live_ai)
@@ -1016,7 +1016,7 @@ class StudioWindow(QMainWindow):
         self._state = replace(self._state, live_ai_enabled=new_val).sanitized()
         self._apply_all_ui(immediate_save=True)
         if new_val:
-            self._on_status("AI Live ON — UVR-MDX-NET will process ALL apps (~6s buffer, instant STFT during warmup)", "live")
+            self._on_status("AI Live ON — UVR-MDX-NET active on ALL apps (~11s studio buffer, instant STFT during warmup)", "live")
             if self._state.focus_mode == AudioFocus.FULL:
                 self._stem_badge.setText("● AI LIVE READY")
                 self._stem_badge.setStyleSheet(f"color: {STATUS_LIVE}; font-size: 9px; font-weight: 800; border: none; background: transparent;")
@@ -1055,7 +1055,7 @@ class StudioWindow(QMainWindow):
         if self.engine.has_ai_stems:
             engine_lbl = "AI Stems"
         elif self.engine.is_capturing and self._state.live_ai_enabled and mode != AudioFocus.FULL:
-            engine_lbl = "AI Live · ALL APPS (~6s buffer)"
+            engine_lbl = "AI Live · ALL APPS (~11s studio buffer)"
         elif self.engine.is_capturing:
             engine_lbl = "Live 2048-pt STFT"
         else:
