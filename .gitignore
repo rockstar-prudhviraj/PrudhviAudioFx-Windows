@@ -8,9 +8,12 @@ dist/
 *.log
 *.wav
 !docs/**/*.wav
+*.onnx
+models/
 *.pfx
 *.p12
 *.key
 *.pem
 restore_audio.json
+crash_state.json
 signing/

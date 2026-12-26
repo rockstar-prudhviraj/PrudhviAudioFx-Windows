@@ -1,20 +1,26 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_dynamic_libs, collect_data_files
 
 block_cipher = None
+
+ort_bins = collect_dynamic_libs("onnxruntime")
+ort_datas = collect_data_files("onnxruntime")
 
 a = Analysis(
     ["app.py"],
     pathex=["."],
     binaries=[
         ("native/prudhvi_dsp.dll", "native"),
-    ],
+    ] + ort_bins,
     datas=[
         ("assets/prudhviaudiofx.ico", "assets"),
         ("assets/prudhviaudiofx.png", "assets"),
-    ],
+    ] + ort_datas,
     hiddenimports=[
         "logging.handlers",
         "pyaudiowpatch",
+        "onnxruntime",
+        "onnxruntime.capi._pybind_state",
         "PySide6.QtMultimedia",
         "PySide6.QtNetwork",
     ],
@@ -65,7 +71,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name="PrudhviAudioFx-Windows-v1.3",
+    name="PrudhviAudioFx-Windows-v1.1",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

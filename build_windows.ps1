@@ -1,4 +1,4 @@
-﻿param(
+param(
     [string]$PfxPath = "",
     [string]$PfxPassword = "",
     [string]$Thumbprint = "",
@@ -29,7 +29,7 @@ Write-Host "=== Building standalone executable via PyInstaller ===" -ForegroundC
 python -m PyInstaller --noconfirm --clean PrudhviAudioFx.spec
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-$exePath = "dist/PrudhviAudioFx-Windows-v1.3.exe"
+$exePath = "dist/PrudhviAudioFx-Windows-v1.1.exe"
 if (-not $SkipSign) {
     Write-Host "=== Authenticode-signing $exePath ===" -ForegroundColor Cyan
     & "$PSScriptRoot\sign_windows.ps1" -TargetPath $exePath -PfxPath $PfxPath -PfxPassword $PfxPassword -Thumbprint $Thumbprint

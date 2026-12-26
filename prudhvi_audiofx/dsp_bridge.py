@@ -11,7 +11,7 @@ from typing import List
 
 import numpy as np
 
-from .models import OmniFxState, ReverbMode, finite_or_default
+from .models import AudioFocus, OmniFxState, ReverbMode, finite_or_default
 
 NUM_SPECTRUM_BANDS = 24
 
@@ -33,6 +33,7 @@ class _CDspParams(ctypes.Structure):
         ("reverb_scale", ctypes.c_float),
         ("playback_speed", ctypes.c_float),
         ("master_volume", ctypes.c_float),
+        ("focus_mode", ctypes.c_int),
     ]
 
 
@@ -178,6 +179,7 @@ class RealTimeDsp:
                 return
             if self._using_native and self._lib and self._ctx:
                 reverb = safe.reverb_mode if isinstance(safe.reverb_mode, ReverbMode) else ReverbMode.OFF
+                focus = safe.focus_mode if isinstance(safe.focus_mode, AudioFocus) else AudioFocus.FULL
                 params = _CDspParams(
                     enabled=1 if safe.enabled else 0,
                     bass_db=safe.bass_db,
@@ -194,6 +196,7 @@ class RealTimeDsp:
                     reverb_scale=reverb.room_scale,
                     playback_speed=safe.playback_speed,
                     master_volume=safe.master_volume,
+                    focus_mode=focus.id_val,
                 )
                 ptr = stereo_f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
                 self._lib.dsp_process_stereo_f32(self._ctx, ptr, frames, ctypes.byref(params))
@@ -206,6 +209,21 @@ class RealTimeDsp:
                 gain = 10.0 ** (safe.loudness_boost_mb / 2000.0)
                 left = flat[0 : frames * 2 : 2] * gain
                 right = flat[1 : frames * 2 : 2] * gain
+                focus = safe.focus_mode if isinstance(safe.focus_mode, AudioFocus) else AudioFocus.FULL
+                if focus != AudioFocus.FULL:
+                    mid = 0.5 * (left + right)
+                    side = 0.5 * (left - right)
+                    if focus == AudioFocus.VOICE_ONLY:
+                        side = side * 0.12
+                        mid = mid * 1.15
+                    elif focus == AudioFocus.INSTRUMENTS_ONLY:
+                        mid = mid * 0.18
+                        side = side * 1.28
+                    elif focus == AudioFocus.MUSIC_ONLY:
+                        mid = mid * 0.55
+                        side = side * 1.32
+                    left = mid + side
+                    right = mid - side
                 if safe.surround_3d > 0:
                     width = 1.0 + (safe.surround_3d / 1000.0) * 1.2
                     mid = 0.5 * (left + right)

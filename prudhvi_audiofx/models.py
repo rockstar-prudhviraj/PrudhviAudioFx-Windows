@@ -63,6 +63,18 @@ class ReverbMode(Enum):
         self.room_scale = room_scale
 
 
+class AudioFocus(Enum):
+    FULL = (0, "Full Mix", "Original balanced audio")
+    MUSIC_ONLY = (3, "Only Music", "Warm music bed, softens lead vocals")
+    INSTRUMENTS_ONLY = (2, "Only Instruments", "Removes center vocals (karaoke)")
+    VOICE_ONLY = (1, "Only Voice", "Isolates center vocals & speech")
+
+    def __init__(self, id_val: int, label: str, description: str):
+        self.id_val = id_val
+        self.label = label
+        self.description = description
+
+
 class PresetCategory(Enum):
     ALL = "All"
     VIBES = "Vibes"
@@ -109,6 +121,8 @@ class OmniFxState:
     capture_device_name: str = ""
     output_device_name: str = ""
     auto_route_all_apps: bool = True
+    focus_mode: AudioFocus = AudioFocus.FULL
+    live_ai_enabled: bool = True
 
     def apply_preset(self, preset: OmniPreset) -> OmniFxState:
         return replace(
@@ -131,6 +145,7 @@ class OmniFxState:
         theme = self.theme if isinstance(self.theme, AppTheme) else AppTheme.PURPLE
         reverb_mode = self.reverb_mode if isinstance(self.reverb_mode, ReverbMode) else ReverbMode.OFF
         engine_mode = self.engine_mode if isinstance(self.engine_mode, EngineMode) else EngineMode.PLAYER
+        focus_mode = self.focus_mode if isinstance(self.focus_mode, AudioFocus) else AudioFocus.FULL
         return OmniFxState(
             enabled=bool(self.enabled),
             selected_preset=preset_name,
@@ -151,6 +166,8 @@ class OmniFxState:
             capture_device_name=str(self.capture_device_name or ""),
             output_device_name=str(self.output_device_name or ""),
             auto_route_all_apps=bool(self.auto_route_all_apps),
+            focus_mode=focus_mode,
+            live_ai_enabled=bool(self.live_ai_enabled),
         )
 
 

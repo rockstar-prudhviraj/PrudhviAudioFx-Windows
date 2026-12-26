@@ -54,6 +54,7 @@ from .models import (
     STUDIO_TEXT_PRIMARY,
     STUDIO_TEXT_SECONDARY,
     AppTheme,
+    AudioFocus,
     EngineMode,
     OmniFxState,
     OmniPreset,
@@ -134,6 +135,8 @@ class StudioWindow(QMainWindow):
         self._tab_btns: List[QPushButton] = []
         self._reverb_btns: Dict[ReverbMode, QPushButton] = {}
         self._speed_btns: Dict[float, QPushButton] = {}
+        self._focus_btns_modes: Dict[AudioFocus, QPushButton] = {}
+        self._focus_btns_mixer: Dict[AudioFocus, QPushButton] = {}
         self._theme_btns: Dict[AppTheme, QPushButton] = {}
         self._sleep_btns: Dict[int, QPushButton] = {}
 
@@ -295,6 +298,66 @@ class StudioWindow(QMainWindow):
         hl.addWidget(self._spectrum)
         lay.addWidget(self._hero_card)
 
+        # Audio Focus Bar (Only Music / Only Instruments / Only Voice + AI Separate)
+        focus_card = StudioCard(radius=16)
+        fl_outer = QVBoxLayout(focus_card)
+        fl_outer.setContentsMargins(16, 10, 16, 10)
+        fl_outer.setSpacing(6)
+        fl = QHBoxLayout()
+        fl.setSpacing(8)
+        ft_wrap = QVBoxLayout()
+        ft_wrap.setSpacing(1)
+        eyebrow_row = QHBoxLayout()
+        eyebrow_row.setSpacing(6)
+        ft_lbl = QLabel("AUDIO FOCUS")
+        ft_lbl.setStyleSheet(f"color: {STUDIO_TEXT_SECONDARY}; font-size: 10px; font-weight: 800; letter-spacing: 1px; border: none; background: transparent;")
+        self._stem_badge = QLabel("● AI LIVE READY" if self._state.live_ai_enabled else "● STFT LIVE")
+        self._stem_badge.setStyleSheet(f"color: {STATUS_LIVE if self._state.live_ai_enabled else STUDIO_TEXT_SECONDARY}; font-size: 9px; font-weight: 800; border: none; background: transparent;")
+        eyebrow_row.addWidget(ft_lbl)
+        eyebrow_row.addWidget(self._stem_badge)
+        self._btn_live_ai = QPushButton("AI Live: ON" if self._state.live_ai_enabled else "AI Live: OFF")
+        self._btn_live_ai.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_live_ai.setFixedHeight(22)
+        self._btn_live_ai.setToolTip(
+            "When ON, real UVR-MDX-NET AI separates vocals/instruments on ALL live apps (Spotify, YouTube, Chrome, etc., ~6s buffer).\n"
+            "When OFF, instant low-latency 2048-pt STFT is used (~45ms delay, great for gaming/movies)."
+        )
+        self._btn_live_ai.clicked.connect(self._toggle_live_ai)
+        eyebrow_row.addWidget(self._btn_live_ai)
+        eyebrow_row.addStretch()
+        self._focus_desc_lbl = QLabel(self._state.focus_mode.description)
+        self._focus_desc_lbl.setStyleSheet(f"color: {STUDIO_TEXT_PRIMARY}; font-size: 11px; font-weight: 600; border: none; background: transparent;")
+        ft_wrap.addLayout(eyebrow_row)
+        ft_wrap.addWidget(self._focus_desc_lbl)
+        fl.addLayout(ft_wrap, 1)
+
+        for fm in AudioFocus:
+            fb = QPushButton(fm.label)
+            fb.setCursor(Qt.CursorShape.PointingHandCursor)
+            fb.setMinimumHeight(32)
+            fb.setToolTip(fm.description)
+            fb.clicked.connect(lambda _c=False, mode=fm: self._set_focus_mode(mode))
+            self._focus_btns_modes[fm] = fb
+            fl.addWidget(fb)
+
+        self._btn_ai_separate = QPushButton("✨ AI Separate")
+        self._btn_ai_separate.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ai_separate.setMinimumHeight(32)
+        self._btn_ai_separate.setToolTip(
+            "Run UVR-MDX-NET neural AI on the loaded song for true studio-grade vocal/instrument/music removal (cached locally)."
+        )
+        self._btn_ai_separate.clicked.connect(self._on_ai_separate_clicked)
+        fl.addWidget(self._btn_ai_separate)
+        fl_outer.addLayout(fl)
+
+        self._stem_bar = QProgressBar()
+        self._stem_bar.setRange(0, 100)
+        self._stem_bar.setTextVisible(False)
+        self._stem_bar.setFixedHeight(4)
+        self._stem_bar.setVisible(False)
+        fl_outer.addWidget(self._stem_bar)
+        lay.addWidget(focus_card)
+
         # Category Filter Chips
         chips_row = QHBoxLayout()
         chips_row.setSpacing(8)
@@ -425,6 +488,43 @@ class StudioWindow(QMainWindow):
         bottom.addWidget(spd_card, 1)
 
         lay.addLayout(bottom)
+
+        # Audio Focus card in Mixer tab (mirrors Modes tab)
+        mfocus_card = StudioCard(radius=18)
+        mfl = QHBoxLayout(mfocus_card)
+        mfl.setContentsMargins(18, 13, 18, 13)
+        mfl.setSpacing(10)
+        mft_wrap = QVBoxLayout()
+        mft_wrap.setSpacing(2)
+        mft_t = QLabel("Audio Focus (Stem Filter)")
+        mft_t.setStyleSheet(f"color: {STUDIO_TEXT_PRIMARY}; font-size: 14px; font-weight: 800; border: none; background: transparent;")
+        self._focus_desc_mixer = QLabel(self._state.focus_mode.description)
+        self._focus_desc_mixer.setStyleSheet(f"color: {STUDIO_TEXT_SECONDARY}; font-size: 11px; border: none; background: transparent;")
+        mft_wrap.addWidget(mft_t)
+        mft_wrap.addWidget(self._focus_desc_mixer)
+        mfl.addLayout(mft_wrap, 1)
+        for fm in AudioFocus:
+            fb = QPushButton(fm.label)
+            fb.setCursor(Qt.CursorShape.PointingHandCursor)
+            fb.setMinimumHeight(34)
+            fb.setToolTip(fm.description)
+            fb.clicked.connect(lambda _c=False, mode=fm: self._set_focus_mode(mode))
+            self._focus_btns_mixer[fm] = fb
+            mfl.addWidget(fb)
+        self._btn_ai_separate_mixer = QPushButton("✨ AI Separate")
+        self._btn_ai_separate_mixer.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ai_separate_mixer.setMinimumHeight(34)
+        self._btn_ai_separate_mixer.setToolTip("Run UVR-MDX-NET neural AI for true vocal/instrument/music removal.")
+        self._btn_ai_separate_mixer.clicked.connect(self._on_ai_separate_clicked)
+        mfl.addWidget(self._btn_ai_separate_mixer)
+        self._btn_live_ai_mixer = QPushButton("AI Live: ON" if self._state.live_ai_enabled else "AI Live: OFF")
+        self._btn_live_ai_mixer.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_live_ai_mixer.setMinimumHeight(34)
+        self._btn_live_ai_mixer.setToolTip("Toggle real neural AI on ALL live apps (Spotify, YouTube, Chrome, etc., ~6s buffer).")
+        self._btn_live_ai_mixer.clicked.connect(self._toggle_live_ai)
+        mfl.addWidget(self._btn_live_ai_mixer)
+        lay.addWidget(mfocus_card)
+
         lay.addStretch()
         return self._wrap_scroll(content)
 
@@ -771,6 +871,9 @@ class StudioWindow(QMainWindow):
         self.engine.playing_changed.connect(self._on_playing_changed)
         self.engine.capture_changed.connect(self._on_capture_changed)
         self.engine.routing_changed.connect(self._on_routing_changed)
+        self.engine.stems_progress.connect(self._on_stems_progress)
+        self.engine.stems_ready.connect(self._on_stems_ready)
+        self.engine.live_ai_status_changed.connect(self._on_live_ai_status)
         self.engine.export_finished.connect(self._on_export_finished)
         self.engine.sleep_remaining_changed.connect(self._on_sleep_remaining)
         self.engine.sleep_finished.connect(self._on_sleep_finished)
@@ -907,6 +1010,109 @@ class StudioWindow(QMainWindow):
             kwargs["selected_preset"] = "Custom"
         self._state = replace(self._state, **kwargs).sanitized()
         self._apply_all_ui(immediate_save=False)
+
+    def _toggle_live_ai(self) -> None:
+        new_val = not self._state.live_ai_enabled
+        self._state = replace(self._state, live_ai_enabled=new_val).sanitized()
+        self._apply_all_ui(immediate_save=True)
+        if new_val:
+            self._on_status("AI Live ON — UVR-MDX-NET will process ALL apps (~6s buffer, instant STFT during warmup)", "live")
+            if self._state.focus_mode == AudioFocus.FULL:
+                self._stem_badge.setText("● AI LIVE READY")
+                self._stem_badge.setStyleSheet(f"color: {STATUS_LIVE}; font-size: 9px; font-weight: 800; border: none; background: transparent;")
+        else:
+            self._on_status("AI Live OFF — using instant low-latency 2048-pt STFT (~45ms)", "info")
+            self._stem_badge.setText("● STFT LIVE")
+            self._stem_badge.setStyleSheet(f"color: {STUDIO_TEXT_SECONDARY}; font-size: 9px; font-weight: 800; border: none; background: transparent;")
+
+    def _on_live_ai_status(self, tag: str, msg: str) -> None:
+        if self.engine.has_ai_stems and not self.engine.is_capturing:
+            return
+        if tag == "ai_live":
+            self._stem_badge.setText("● AI LIVE · ALL APPS")
+            self._stem_badge.setStyleSheet(f"color: {STATUS_LIVE}; font-size: 9px; font-weight: 800; border: none; background: transparent;")
+        elif tag == "ai_buffering":
+            self._stem_badge.setText("● AI BUFFERING")
+            self._stem_badge.setStyleSheet("color: #F59E0B; font-size: 9px; font-weight: 800; border: none; background: transparent;")
+        elif tag == "ai_downloading":
+            self._stem_badge.setText("● AI DOWNLOADING")
+            self._stem_badge.setStyleSheet("color: #38BDF8; font-size: 9px; font-weight: 800; border: none; background: transparent;")
+        elif tag in ("ai_fallback", "ai_unavailable"):
+            self._stem_badge.setText("● STFT LIVE")
+            self._stem_badge.setStyleSheet(f"color: {STUDIO_TEXT_SECONDARY}; font-size: 9px; font-weight: 800; border: none; background: transparent;")
+        else:
+            txt = "● AI LIVE READY" if self._state.live_ai_enabled else "● STFT LIVE"
+            col = STATUS_LIVE if self._state.live_ai_enabled else STUDIO_TEXT_SECONDARY
+            self._stem_badge.setText(txt)
+            self._stem_badge.setStyleSheet(f"color: {col}; font-size: 9px; font-weight: 800; border: none; background: transparent;")
+        if msg and self.engine.is_capturing:
+            self._focus_desc_lbl.setText(msg)
+            self._focus_desc_mixer.setText(msg)
+
+    def _set_focus_mode(self, mode: AudioFocus) -> None:
+        self._state = replace(self._state, focus_mode=mode).sanitized()
+        self._apply_all_ui(immediate_save=True)
+        if self.engine.has_ai_stems:
+            engine_lbl = "AI Stems"
+        elif self.engine.is_capturing and self._state.live_ai_enabled and mode != AudioFocus.FULL:
+            engine_lbl = "AI Live · ALL APPS (~6s buffer)"
+        elif self.engine.is_capturing:
+            engine_lbl = "Live 2048-pt STFT"
+        else:
+            engine_lbl = "AI Live ready for All Apps / ✨ AI Separate for local tracks"
+        self._on_status(f"Audio Focus: {mode.label} ({engine_lbl})", "info")
+
+    def _on_ai_separate_clicked(self) -> None:
+        if not self.engine.has_track:
+            QMessageBox.information(
+                self,
+                APP_NAME,
+                "Open a song (MP3 / WAV / FLAC / M4A) for instant offline AI stems.\n\n"
+                "For Spotify / YouTube / Chrome / ALL apps: just turn on System Capture with 'AI Live: ON' and pick Only Music / Only Instruments / Only Voice — true neural AI runs automatically!",
+            )
+            return
+        if not self.engine.ai_separation_available:
+            QMessageBox.warning(self, APP_NAME, "ONNX Runtime is unavailable in this build.")
+            return
+        if self.engine.has_ai_stems:
+            self._on_status("AI Stems are already ready for this track! Switch Only Music / Instruments / Voice.", "live")
+            return
+        self._btn_ai_separate.setEnabled(False)
+        self._btn_ai_separate_mixer.setEnabled(False)
+        self._btn_ai_separate.setText("Separating...")
+        self._btn_ai_separate_mixer.setText("Separating...")
+        self._stem_bar.setVisible(True)
+        self._stem_bar.setValue(2)
+        self.engine.separate_current_track()
+
+    def _on_stems_progress(self, pct: int, msg: str) -> None:
+        self._stem_bar.setVisible(0 < pct < 100)
+        self._stem_bar.setValue(max(0, min(100, pct)))
+        if msg:
+            self._focus_desc_lbl.setText(msg)
+            self._focus_desc_mixer.setText(msg)
+
+    def _on_stems_ready(self, ready: bool, msg: str) -> None:
+        self._stem_bar.setVisible(False)
+        self._btn_ai_separate.setEnabled(True)
+        self._btn_ai_separate_mixer.setEnabled(True)
+        if ready:
+            self._btn_ai_separate.setText("✓ AI Ready")
+            self._btn_ai_separate_mixer.setText("✓ AI Ready")
+            self._stem_badge.setText("● AI STEMS READY")
+            self._stem_badge.setStyleSheet(f"color: {STATUS_LIVE}; font-size: 9px; font-weight: 800; border: none; background: transparent;")
+            self._focus_desc_lbl.setText(msg or self._state.focus_mode.description)
+            self._focus_desc_mixer.setText(msg or self._state.focus_mode.description)
+        else:
+            self._btn_ai_separate.setText("✨ AI Separate")
+            self._btn_ai_separate_mixer.setText("✨ AI Separate")
+            txt = "● AI LIVE READY" if self._state.live_ai_enabled else "● STFT LIVE"
+            col = STATUS_LIVE if self._state.live_ai_enabled else STUDIO_TEXT_SECONDARY
+            self._stem_badge.setText(txt)
+            self._stem_badge.setStyleSheet(f"color: {col}; font-size: 9px; font-weight: 800; border: none; background: transparent;")
+            self._focus_desc_lbl.setText(self._state.focus_mode.description)
+            self._focus_desc_mixer.setText(self._state.focus_mode.description)
+        self._apply_button_styles()
 
     def _reset_eq(self) -> None:
         self._state = replace(
@@ -1201,9 +1407,14 @@ class StudioWindow(QMainWindow):
         # Hero
         preset_obj = next((p for p in OMNI_PRESETS if p.name == self._state.selected_preset), None)
         self._hero_name.setText(self._state.selected_preset)
-        self._hero_tagline.setText(
+        base_tagline = (
             preset_obj.tagline if preset_obj else f"Custom curve • {self._state.reverb_mode.label} reverb • {self._state.playback_speed:.2f}x"
         )
+        if self._state.focus_mode != AudioFocus.FULL:
+            base_tagline = f"{base_tagline}  •  Focus: {self._state.focus_mode.label}"
+        self._hero_tagline.setText(base_tagline)
+        self._focus_desc_lbl.setText(self._state.focus_mode.description)
+        self._focus_desc_mixer.setText(self._state.focus_mode.description)
         self._hero_card.setStyleSheet(
             f"#StudioCard {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 {th.container}, stop:0.65 {STUDIO_SURFACE}, stop:1 #111321); "
             f"border: 1px solid rgba(255,255,255,0.12); border-radius: 20px; }}"
@@ -1247,6 +1458,10 @@ class StudioWindow(QMainWindow):
             f"color: #FFFFFF; background: {th.primary}; border-radius: 6px; padding: 2px 7px; font-size: 9px; font-weight: 800;"
         )
         self._decode_bar.setStyleSheet(
+            f"QProgressBar {{ background: rgba(255,255,255,0.08); border-radius: 2px; border: none; }}"
+            f"QProgressBar::chunk {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {th.primary}, stop:1 {th.secondary}); border-radius: 2px; }}"
+        )
+        self._stem_bar.setStyleSheet(
             f"QProgressBar {{ background: rgba(255,255,255,0.08); border-radius: 2px; border: none; }}"
             f"QProgressBar::chunk {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0, stop:0 {th.primary}, stop:1 {th.secondary}); border-radius: 2px; }}"
         )
@@ -1295,6 +1510,25 @@ class StudioWindow(QMainWindow):
 
         for sv, b in self._speed_btns.items():
             b.setStyleSheet(chip_style(abs(sv - self._state.playback_speed) < 0.015, rad=9))
+
+        for fm, b in self._focus_btns_modes.items():
+            b.setStyleSheet(chip_style(fm == self._state.focus_mode, rad=11))
+
+        for fm, b in self._focus_btns_mixer.items():
+            b.setStyleSheet(chip_style(fm == self._state.focus_mode, rad=10))
+
+        ai_highlight = self.engine.has_ai_stems or (self.engine.has_track and self._state.focus_mode != AudioFocus.FULL)
+        self._btn_ai_separate.setStyleSheet(chip_style(ai_highlight, rad=11))
+        self._btn_ai_separate_mixer.setStyleSheet(chip_style(ai_highlight, rad=10))
+        live_ai_on = self._state.live_ai_enabled
+        self._btn_live_ai.setText("AI Live: ON" if live_ai_on else "AI Live: OFF")
+        self._btn_live_ai_mixer.setText("AI Live: ON" if live_ai_on else "AI Live: OFF")
+        self._btn_live_ai.setStyleSheet(
+            f"QPushButton {{ color: {'#FFFFFF' if live_ai_on else STUDIO_TEXT_SECONDARY}; font-size: 9px; font-weight: 800; padding: 2px 8px; "
+            f"background: {'rgba(16,185,129,0.28)' if live_ai_on else 'rgba(255,255,255,0.06)'}; "
+            f"border: 1px solid {STATUS_LIVE if live_ai_on else 'rgba(255,255,255,0.12)'}; border-radius: 7px; }}"
+        )
+        self._btn_live_ai_mixer.setStyleSheet(chip_style(live_ai_on, rad=10))
 
         for theme, b in self._theme_btns.items():
             active = theme == self._state.theme

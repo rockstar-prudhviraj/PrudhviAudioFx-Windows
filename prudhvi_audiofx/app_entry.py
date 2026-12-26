@@ -1,36 +1,126 @@
 from __future__ import annotations
 
+import atexit
+import faulthandler
+import json
 import logging
 import sys
 import threading
+import time
+import traceback
+from dataclasses import replace
 from pathlib import Path
+from typing import TextIO
 
+from PySide6.QtCore import QtMsgType, qInstallMessageHandler
 from PySide6.QtGui import QFont
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import APP_EDITION, APP_NAME, APP_VERSION
 from .assets import load_qt_icon
-from .preferences import setup_logging
+from .models import AudioFocus, EngineMode
+from .preferences import config_dir, load_state, log_path, save_state, setup_logging
 from .studio_window import StudioWindow
 from .windows_routing import restore_default_output
 
 _IPC_NAME = "PrudhviAudioFx-SingleInstance"
+_CRASH_LOG_MAX_BYTES = 256 * 1024
+_CRASH_LOOP_WINDOW_SEC = 15.0
 _logger = logging.getLogger("PrudhviAudioFx")
+_crash_log_fh: TextIO | None = None
+_atexit_registered = False
+
+
+def crash_log_path() -> Path:
+    return config_dir() / "crash.log"
+
+
+def crash_state_path() -> Path:
+    return config_dir() / "crash_state.json"
+
+
+def _emergency_restore_audio() -> None:
+    try:
+        restore_default_output()
+    except Exception:
+        pass
+
+
+def _write_crash_log(header: str, detail: str) -> None:
+    try:
+        p = crash_log_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists() and p.stat().st_size > _CRASH_LOG_MAX_BYTES:
+            p.write_text("", encoding="utf-8")
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        with p.open("a", encoding="utf-8") as fh:
+            fh.write(f"\n=== [{ts}] {APP_NAME} v{APP_VERSION} | {header} ===\n{detail}\n")
+    except Exception:
+        pass
+
+
+def _enable_faulthandler() -> None:
+    """Capture native C / DLL / ONNX / WASAPI segfaults cleanly even under PyInstaller console=False."""
+    global _crash_log_fh
+    try:
+        p = crash_log_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.exists() and p.stat().st_size > _CRASH_LOG_MAX_BYTES:
+            p.write_text("", encoding="utf-8")
+        _crash_log_fh = p.open("a", encoding="utf-8")
+        faulthandler.enable(file=_crash_log_fh, all_threads=True)
+    except Exception:
+        _crash_log_fh = None
+
+
+def _close_faulthandler() -> None:
+    global _crash_log_fh
+    try:
+        if faulthandler.is_enabled():
+            faulthandler.disable()
+    except Exception:
+        pass
+    if _crash_log_fh is not None:
+        try:
+            _crash_log_fh.flush()
+            _crash_log_fh.close()
+        except Exception:
+            pass
+        _crash_log_fh = None
+
+
+def _install_qt_message_handler() -> None:
+    def _qt_handler(msg_type: QtMsgType, _context, message: str) -> None:
+        if msg_type == QtMsgType.QtDebugMsg:
+            return
+        if msg_type == QtMsgType.QtInfoMsg:
+            _logger.info("Qt: %s", message)
+        elif msg_type == QtMsgType.QtWarningMsg:
+            _logger.warning("Qt: %s", message)
+        elif msg_type == QtMsgType.QtCriticalMsg:
+            _logger.error("Qt Critical: %s", message)
+            _write_crash_log("Qt Critical", message)
+        elif msg_type == QtMsgType.QtFatalMsg:
+            _emergency_restore_audio()
+            _logger.critical("Qt Fatal: %s", message)
+            _write_crash_log("Qt Fatal", message)
+
+    qInstallMessageHandler(_qt_handler)
 
 
 def _install_exception_hooks() -> None:
+    global _atexit_registered
     prev_excepthook = sys.excepthook
 
     def _handle_sys_exception(exc_type, exc_value, exc_tb) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
             prev_excepthook(exc_type, exc_value, exc_tb)
             return
-        try:
-            restore_default_output()
-        except Exception:
-            pass
+        _emergency_restore_audio()
+        tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
         _logger.critical("Unhandled exception", exc_info=(exc_type, exc_value, exc_tb))
+        _write_crash_log("Unhandled Main Exception", tb_text)
         prev_excepthook(exc_type, exc_value, exc_tb)
 
     sys.excepthook = _handle_sys_exception
@@ -39,13 +129,73 @@ def _install_exception_hooks() -> None:
         if args.exc_type is not None and issubclass(args.exc_type, SystemExit):
             return
         thread_name = args.thread.name if args.thread is not None else "unknown"
+        tb_text = "".join(
+            traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback)
+        )
         _logger.critical(
             "Unhandled exception in thread '%s'",
             thread_name,
             exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
         )
+        _write_crash_log(f"Unhandled Thread Exception ({thread_name})", tb_text)
 
     threading.excepthook = _handle_thread_exception
+
+    if not _atexit_registered:
+        atexit.register(_emergency_restore_audio)
+        atexit.register(_close_faulthandler)
+        _atexit_registered = True
+
+
+def check_and_mark_session(state_file: Path | None = None) -> tuple[bool, bool]:
+    """Detect prior unclean exit and rapid crash loop.
+
+    Returns (recovered_from_unclean_exit, enter_safe_mode).
+    """
+    target = state_file or crash_state_path()
+    now = time.time()
+    unclean = False
+    safe_mode = False
+    streak = 0
+    try:
+        if target.exists():
+            raw = json.loads(target.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("active"):
+                unclean = True
+                prev_ts = float(raw.get("started_at", 0.0) or 0.0)
+                prev_streak = int(raw.get("crash_streak", 0) or 0)
+                if 0.0 < (now - prev_ts) <= _CRASH_LOOP_WINDOW_SEC:
+                    streak = prev_streak + 1
+                    safe_mode = True
+                else:
+                    streak = 1
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "active": True,
+                    "version": APP_VERSION,
+                    "started_at": now,
+                    "crash_streak": streak,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        tmp.replace(target)
+    except Exception:
+        pass
+    return unclean, safe_mode
+
+
+def clear_session_marker(state_file: Path | None = None) -> None:
+    target = state_file or crash_state_path()
+    try:
+        if target.exists():
+            target.unlink()
+    except OSError:
+        pass
 
 
 def _extract_audio_arg(argv: list[str]) -> str | None:
@@ -110,9 +260,25 @@ def _start_single_instance_server(win: StudioWindow) -> QLocalServer:
     return server
 
 
+def _show_fatal_dialog(exc: Exception) -> None:
+    try:
+        QMessageBox.critical(
+            None,
+            f"{APP_NAME} — Unexpected Error",
+            f"Something unexpected happened and {APP_NAME} closed safely to protect your Windows audio.\n\n"
+            f"Your default speakers/headphones were restored automatically.\n\n"
+            f"Error: {exc}\n"
+            f"Logs: {log_path()}",
+        )
+    except Exception:
+        pass
+
+
 def main() -> int:
     setup_logging()
+    _enable_faulthandler()
     _install_exception_hooks()
+    _install_qt_message_handler()
     _logger.info("Starting %s v%s (%s)", APP_NAME, APP_VERSION, APP_EDITION)
 
     app = QApplication(sys.argv)
@@ -125,23 +291,57 @@ def main() -> int:
     audio_arg = _extract_audio_arg(sys.argv)
     if _notify_existing_instance(audio_arg):
         _logger.info("Forwarded launch request to existing instance and exited.")
+        _close_faulthandler()
         return 0
 
-    # If a previous run terminated unexpectedly (e.g. power cut) while auto-routing all apps,
-    # restore the user's real speakers/headphones immediately.
+    # Recover orphaned Windows default output immediately if a prior run died unexpectedly.
     restored = restore_default_output()
     if restored:
         _logger.info("Recovered orphaned Windows default output back to '%s'", restored)
 
-    win = StudioWindow()
-    server = _start_single_instance_server(win)
-    app.aboutToQuit.connect(server.close)
-    win.show()
+    unclean, safe_mode = check_and_mark_session()
+    if unclean:
+        _logger.warning("Previous session did not exit cleanly (safe_mode=%s)", safe_mode)
+    if safe_mode:
+        # Break rapid crash loops automatically by resetting risky startup modes to safe defaults.
+        recovered = replace(
+            load_state(),
+            engine_mode=EngineMode.PLAYER,
+            focus_mode=AudioFocus.FULL,
+            live_ai_enabled=False,
+        )
+        save_state(recovered)
+        _logger.warning("Anti-Crash Safe Mode activated: reset to Studio Player / Full Mix / AI Live OFF.")
 
-    # If launched with a valid audio file argument ("Open with PrudhviAudioFx"), load it immediately.
-    if audio_arg:
-        win.engine.load_file(audio_arg)
+    win = None
+    try:
+        win = StudioWindow()
+        server = _start_single_instance_server(win)
+        app.aboutToQuit.connect(server.close)
+        win.show()
 
-    code = app.exec()
-    _logger.info("Exited cleanly with code %d", code)
-    return code
+        if safe_mode:
+            win._on_status("Safe Mode recovered from rapid crash — Live AI temporarily paused", "warn")
+
+        # If launched with a valid audio file argument ("Open with PrudhviAudioFx"), load it immediately.
+        if audio_arg:
+            win.engine.load_file(audio_arg)
+
+        code = app.exec()
+        clear_session_marker()
+        _logger.info("Exited cleanly with code %d", code)
+        return code
+    except Exception as exc:
+        _emergency_restore_audio()
+        tb_text = traceback.format_exc()
+        _logger.critical("Fatal error during run: %s", exc, exc_info=True)
+        _write_crash_log("Fatal Runtime Error", tb_text)
+        if win is not None:
+            try:
+                win.engine.shutdown()
+            except Exception:
+                pass
+        _show_fatal_dialog(exc)
+        return 1
+    finally:
+        _close_faulthandler()

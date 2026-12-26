@@ -7,7 +7,7 @@ import tempfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from .models import AppTheme, EngineMode, OmniFxState, ReverbMode, default_state
+from .models import AppTheme, AudioFocus, EngineMode, OmniFxState, ReverbMode, default_state
 
 _LOGGER_CONFIGURED = False
 
@@ -100,6 +100,8 @@ def load_state(path: Path | None = None) -> OmniFxState:
             capture_device_name=str(raw.get("capture_device_name") or ""),
             output_device_name=str(raw.get("output_device_name") or ""),
             auto_route_all_apps=_safe_bool(raw.get("auto_route_all_apps"), True),
+            focus_mode=_safe_enum(AudioFocus, raw.get("focus_mode"), AudioFocus.FULL),
+            live_ai_enabled=_safe_bool(raw.get("live_ai_enabled"), True),
         ).sanitized()
     except Exception:
         return default_state()
@@ -130,6 +132,8 @@ def save_state(state: OmniFxState, path: Path | None = None) -> bool:
             "capture_device_name": safe.capture_device_name,
             "output_device_name": safe.output_device_name,
             "auto_route_all_apps": safe.auto_route_all_apps,
+            "focus_mode": safe.focus_mode.name,
+            "live_ai_enabled": safe.live_ai_enabled,
         }
         data = json.dumps(payload, indent=2, allow_nan=False)
         fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")

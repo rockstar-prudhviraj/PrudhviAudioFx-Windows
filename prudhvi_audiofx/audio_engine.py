@@ -15,7 +15,9 @@ from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtMultimedia import QAudioDecoder, QAudioFormat
 
 from .dsp_bridge import MeterSnapshot, RealTimeDsp
-from .models import OmniFxState, default_state
+from .ai_separator import ORT_AVAILABLE, is_model_ready as ai_model_ready, separate_stems
+from .live_ai import LiveAiSeparator
+from .models import AudioFocus, OmniFxState, default_state
 from .windows_routing import (
     activate_all_apps_routing,
     is_virtual_audio_device,
@@ -78,6 +80,9 @@ class AudioEngine(QObject):
     sleep_finished = Signal()
     devices_changed = Signal()
     routing_changed = Signal(bool, str)        # (auto_routed_active, detail)
+    stems_progress = Signal(int, str)          # (percent, message)
+    stems_ready = Signal(bool, str)            # (ready, message)
+    live_ai_status_changed = Signal(str, str)  # (tag, message)
 
     def __init__(self, initial_state: Optional[OmniFxState] = None, parent: Optional[QObject] = None):
         super().__init__(parent)
@@ -87,11 +92,20 @@ class AudioEngine(QObject):
         self._lifecycle_lock = threading.RLock()
         self._dsp = RealTimeDsp(TARGET_SAMPLE_RATE)
         self._dsp_lock = threading.Lock()
+        self._live_ai = LiveAiSeparator(
+            status_cb=lambda tag, msg: self.live_ai_status_changed.emit(tag, msg)
+        )
 
         # Player state (PCM array is treated as immutable once assigned)
         self._pcm_lock = threading.Lock()
         self._pcm: Optional[np.ndarray] = None  # shape (frames, 2), float32 C-contiguous
         self._pcm_sr: int = TARGET_SAMPLE_RATE
+        self._stem_inst: Optional[np.ndarray] = None
+        self._stem_vocal: Optional[np.ndarray] = None
+        self._stem_music: Optional[np.ndarray] = None
+        self._stem_gen: int = 0
+        self._stem_running: bool = False
+        self._stem_cancel_evt: Optional[threading.Event] = None
         self._track_name: str = ""
         self._track_path: str = ""
         self._play_pos: float = 0.0
@@ -155,6 +169,24 @@ class AudioEngine(QObject):
     def has_track(self) -> bool:
         with self._pcm_lock:
             return self._pcm is not None and self._pcm.shape[0] > 0
+
+    @property
+    def has_ai_stems(self) -> bool:
+        with self._pcm_lock:
+            return self._stem_inst is not None and self._stem_vocal is not None
+
+    @property
+    def ai_separation_available(self) -> bool:
+        return ORT_AVAILABLE
+
+    @property
+    def ai_model_cached(self) -> bool:
+        return ai_model_ready()
+
+    @property
+    def is_separating_stems(self) -> bool:
+        with self._pcm_lock:
+            return self._stem_running
 
     @property
     def track_name(self) -> str:
@@ -444,18 +476,102 @@ class AudioEngine(QObject):
             np.nan_to_num(stereo, nan=0.0, posinf=0.0, neginf=0.0), dtype=np.float32
         )
         with self._pcm_lock:
+            self._stem_gen += 1
+            if self._stem_cancel_evt is not None:
+                self._stem_cancel_evt.set()
+                self._stem_cancel_evt = None
+            self._stem_running = False
+            self._stem_inst = None
+            self._stem_vocal = None
+            self._stem_music = None
             self._pcm = stereo
             self._pcm_sr = sr
             self._track_path = str(path)
             self._track_name = path.stem
             self._play_pos = 0.0
             self._seek_request = None
+        self.stems_ready.emit(False, "")
         dur = stereo.shape[0] / float(sr)
         self.decode_progress.emit(100)
         self.track_loaded.emit(path.name, dur)
         self.position_changed.emit(0.0, dur)
         self.status_changed.emit(f"Loaded {path.name} ({self._fmt_time(dur)})", "info")
         self.play()
+
+    def _select_active_pcm_locked(self, state: OmniFxState) -> tuple[Optional[np.ndarray], AudioFocus]:
+        """Must be called with self._pcm_lock held. Returns (pcm, dsp_focus_mode)."""
+        if self._pcm is None:
+            return None, state.focus_mode
+        if state.enabled and self._stem_inst is not None and self._stem_vocal is not None:
+            if state.focus_mode == AudioFocus.VOICE_ONLY:
+                return self._stem_vocal, AudioFocus.FULL
+            if state.focus_mode == AudioFocus.INSTRUMENTS_ONLY:
+                return self._stem_inst, AudioFocus.FULL
+            if state.focus_mode == AudioFocus.MUSIC_ONLY:
+                return (self._stem_music if self._stem_music is not None else self._stem_inst), AudioFocus.FULL
+        return self._pcm, state.focus_mode
+
+    def separate_current_track(self) -> None:
+        """Run UVR-MDX-NET AI stem separation in background for true vocal/instrument/music removal."""
+        if self._shutting_down:
+            return
+        with self._pcm_lock:
+            if self._stem_running:
+                self.status_changed.emit("AI stem separation is already running...", "info")
+                return
+            if self._pcm is None or self._pcm.shape[0] < 2:
+                self.status_changed.emit("Load a song first to run AI stem separation.", "warn")
+                return
+            pcm_ref = self._pcm
+            sr = self._pcm_sr or TARGET_SAMPLE_RATE
+            self._stem_gen += 1
+            gen = self._stem_gen
+            cancel_evt = threading.Event()
+            self._stem_cancel_evt = cancel_evt
+            self._stem_running = True
+
+        self.stems_progress.emit(1, "Preparing AI Stem Engine...")
+        self.status_changed.emit("Running AI stem separation (UVR-MDX-NET)...", "info")
+
+        def _worker():
+            try:
+                inst, vocal = separate_stems(
+                    pcm_ref,
+                    sr,
+                    progress_cb=lambda pct, msg: (
+                        self.stems_progress.emit(pct, msg) if not cancel_evt.is_set() else None
+                    ),
+                    cancel_evt=cancel_evt,
+                )
+                # Warm music bed: pure AI instrumental + gentle stereo width (zero lead vocal bleed)
+                mid = 0.5 * (inst[:, 0] + inst[:, 1])
+                side = 0.5 * (inst[:, 0] - inst[:, 1]) * 1.18
+                music = np.ascontiguousarray(
+                    np.clip(np.stack([mid + side, mid - side], axis=1), -1.0, 1.0),
+                    dtype=np.float32,
+                )
+                with self._pcm_lock:
+                    if gen != self._stem_gen or self._shutting_down or cancel_evt.is_set():
+                        return
+                    self._stem_inst = inst
+                    self._stem_vocal = vocal
+                    self._stem_music = music
+                    self._stem_running = False
+                    self._stem_cancel_evt = None
+                self.stems_ready.emit(True, "AI Stems Ready — switch Only Music / Only Instruments / Only Voice instantly!")
+                self.status_changed.emit("AI Stems Ready — true vocal & instrument removal active!", "live")
+            except Exception as exc:
+                LOGGER.warning("AI stem separation failed: %s", exc)
+                with self._pcm_lock:
+                    if gen == self._stem_gen:
+                        self._stem_running = False
+                        self._stem_cancel_evt = None
+                if not cancel_evt.is_set() and not self._shutting_down:
+                    self.stems_progress.emit(0, "")
+                    self.stems_ready.emit(False, str(exc))
+                    self.status_changed.emit(f"AI separation failed: {exc}", "error")
+
+        threading.Thread(target=_worker, name=f"AiStems-{gen}", daemon=True).start()
 
     def load_demo_synth(self) -> None:
         """Generate a lush built-in ambient chord preview so users can audition modes immediately."""
@@ -692,7 +808,7 @@ class AudioEngine(QObject):
             while not stop_evt.is_set():
                 state = self.get_state()
                 with self._pcm_lock:
-                    pcm = self._pcm
+                    pcm, dsp_focus = self._select_active_pcm_locked(state)
                     sr = self._pcm_sr or TARGET_SAMPLE_RATE
                     if pcm is None or pcm.shape[0] < 2:
                         break
@@ -728,7 +844,7 @@ class AudioEngine(QObject):
                     block = np.ascontiguousarray(block, dtype=np.float32)
                     self._play_pos = next_pos
 
-                dsp_state = replace(state, playback_speed=1.0)
+                dsp_state = replace(state, playback_speed=1.0, focus_mode=dsp_focus)
                 with self._dsp_lock:
                     self._dsp.process_in_place(block, dsp_state)
                     self._meter_snapshot = self._dsp.get_meters()
@@ -1098,7 +1214,16 @@ class AudioEngine(QObject):
                             stereo = self._resample_linear(stereo, in_sr, out_sr)
                         stereo = np.ascontiguousarray(stereo, dtype=np.float32)
 
-                        capture_dsp.process_in_place(stereo, self.get_state())
+                        cur_state = self.get_state()
+                        if cur_state.enabled and cur_state.live_ai_enabled and cur_state.focus_mode != AudioFocus.FULL:
+                            stereo, used_ai, _ai_tag = self._live_ai.process_block(stereo, out_sr, cur_state.focus_mode)
+                            dsp_state = replace(cur_state, focus_mode=AudioFocus.FULL) if used_ai else cur_state
+                        else:
+                            if self._live_ai.status_tag != "idle":
+                                self._live_ai.reset(deactivate=True)
+                            dsp_state = cur_state
+
+                        capture_dsp.process_in_place(stereo, dsp_state)
                         self._meter_snapshot = capture_dsp.get_meters()
                         last_audio_ts = time.monotonic()
 
@@ -1134,6 +1259,7 @@ class AudioEngine(QObject):
                             except Exception:
                                 pass
         finally:
+            self._live_ai.reset(deactivate=True)
             if routed_by_us:
                 restored = restore_default_output()
                 self._capture_routed = False
@@ -1152,19 +1278,19 @@ class AudioEngine(QObject):
     # Atomic Offline WAV Export (zero-copy PCM reference + progress + guard)
     # ------------------------------------------------------------------
     def export_processed_wav(self, out_path: str) -> None:
+        state = self.get_state()
         with self._export_lock:
             if self._export_running:
                 self.export_finished.emit(False, "An export is already in progress.")
                 return
             with self._pcm_lock:
-                pcm = self._pcm  # immutable reference, zero extra RAM copy!
+                pcm, dsp_focus = self._select_active_pcm_locked(state)
                 sr = self._pcm_sr or TARGET_SAMPLE_RATE
             if pcm is None or pcm.shape[0] < 2:
                 self.export_finished.emit(False, "Load an audio track before exporting.")
                 return
             self._export_running = True
 
-        state = self.get_state()
         self.export_progress.emit(1)
 
         def _worker():
@@ -1179,7 +1305,7 @@ class AudioEngine(QObject):
                 os.close(fd)
                 tmp_path = Path(tmp_name)
 
-                dsp_state = replace(state, playback_speed=1.0)
+                dsp_state = replace(state, playback_speed=1.0, focus_mode=dsp_focus)
                 with wave.open(str(tmp_path), "wb") as wf:
                     wf.setnchannels(2)
                     wf.setsampwidth(2)
@@ -1279,9 +1405,15 @@ class AudioEngine(QObject):
             if self._sleep_stop_evt is not None:
                 self._sleep_stop_evt.set()
                 self._sleep_stop_evt = None
+        with self._pcm_lock:
+            self._stem_gen += 1
+            if self._stem_cancel_evt is not None:
+                self._stem_cancel_evt.set()
+                self._stem_cancel_evt = None
         self._cancel_decoder()
         self.pause()
         self.stop_capture()
+        self._live_ai.shutdown()
         restore_default_output()
         with self._dsp_lock:
             self._dsp.close()

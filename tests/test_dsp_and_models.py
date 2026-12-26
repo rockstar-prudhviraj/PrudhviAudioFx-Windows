@@ -18,6 +18,7 @@ from prudhvi_audiofx.dsp_bridge import RealTimeDsp
 from prudhvi_audiofx.models import (
     OMNI_PRESETS,
     AppTheme,
+    AudioFocus,
     OmniFxState,
     ReverbMode,
     default_state,
@@ -551,6 +552,282 @@ class TestEngineHardening(unittest.TestCase):
         finally:
             engine._capture_running = False
             engine.shutdown()
+
+    def _run_focus_rms(self, freq_hz: float, side_only: bool, focus: AudioFocus) -> float:
+        sr = 48000
+        n = int(sr * 0.4)
+        t = np.arange(n, dtype=np.float32) / sr
+        sig = (0.3 * np.sin(2.0 * math.pi * freq_hz * t)).astype(np.float32)
+        st = np.stack([sig, -sig if side_only else sig], axis=1).copy()
+        dsp = RealTimeDsp(sr)
+        try:
+            state = OmniFxState(
+                enabled=True,
+                bass_db=0.0,
+                mid_db=0.0,
+                treble_db=0.0,
+                surround_3d=0,
+                eight_d=False,
+                loudness_boost_mb=0,
+                reverb_mode=ReverbMode.OFF,
+                reverb_amount=0.0,
+                playback_speed=1.0,
+                master_volume=1.0,
+                focus_mode=focus,
+            )
+            dsp.process_in_place(st, state)
+            self.assertTrue(np.all(np.isfinite(st)))
+            tail = st[n // 2 :]
+            return float(np.sqrt(np.mean(tail * tail)))
+        finally:
+            dsp.close()
+
+    def test_focus_modes_separation_and_balance(self):
+        # Reference FULL levels
+        ref_vocal = self._run_focus_rms(1000.0, False, AudioFocus.FULL)
+        ref_side = self._run_focus_rms(1000.0, True, AudioFocus.FULL)
+        ref_bass = self._run_focus_rms(60.0, False, AudioFocus.FULL)
+
+        # Only Voice: keep center 1 kHz vocal strong, suppress wide stereo & sub-bass strongly
+        v_vocal = self._run_focus_rms(1000.0, False, AudioFocus.VOICE_ONLY)
+        v_side = self._run_focus_rms(1000.0, True, AudioFocus.VOICE_ONLY)
+        v_bass = self._run_focus_rms(60.0, False, AudioFocus.VOICE_ONLY)
+        self.assertGreater(v_vocal, ref_vocal * 1.1)
+        self.assertLess(v_side, ref_side * 0.2)   # > 14 dB cut
+        self.assertLess(v_bass, ref_bass * 0.2)   # > 14 dB cut
+
+        # Only Instruments: cut center 1 kHz vocal (>16 dB), keep 60 Hz bass punchy, boost stereo instruments
+        i_vocal = self._run_focus_rms(1000.0, False, AudioFocus.INSTRUMENTS_ONLY)
+        i_side = self._run_focus_rms(1000.0, True, AudioFocus.INSTRUMENTS_ONLY)
+        i_bass = self._run_focus_rms(60.0, False, AudioFocus.INSTRUMENTS_ONLY)
+        self.assertLess(i_vocal, ref_vocal * 0.15)  # > 16.5 dB vocal removal
+        self.assertGreater(i_bass, ref_bass * 0.8)  # full kick & bass kept
+        self.assertGreater(i_side, ref_side * 1.15) # stereo instruments boosted
+
+        # Only Music: soften center vocals (still audible), boost bass & wide stereo music bed
+        m_vocal = self._run_focus_rms(1000.0, False, AudioFocus.MUSIC_ONLY)
+        m_side = self._run_focus_rms(1000.0, True, AudioFocus.MUSIC_ONLY)
+        m_bass = self._run_focus_rms(60.0, False, AudioFocus.MUSIC_ONLY)
+        self.assertLess(m_vocal, ref_vocal * 0.6)
+        self.assertGreater(m_vocal, i_vocal * 2.0)
+        self.assertGreater(m_side, ref_side * 1.2)
+        self.assertGreater(m_bass, ref_bass * 0.9)
+
+    def test_focus_mode_persistence_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "settings.json"
+            for fm in AudioFocus:
+                self.assertTrue(save_state(replace(default_state(), focus_mode=fm), p))
+                self.assertEqual(load_state(p).focus_mode, fm)
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            raw["focus_mode"] = "INVALID_VALUE"
+            p.write_text(json.dumps(raw), encoding="utf-8")
+            self.assertEqual(load_state(p).focus_mode, AudioFocus.FULL)
+
+    def test_select_active_pcm_locked_ai_stem_routing(self):
+        engine = AudioEngine(default_state())
+        try:
+            mix = np.full((64, 2), 0.25, dtype=np.float32)
+            inst = np.full((64, 2), 0.10, dtype=np.float32)
+            vocal = np.full((64, 2), 0.40, dtype=np.float32)
+            music = np.full((64, 2), 0.60, dtype=np.float32)
+            with engine._pcm_lock:
+                engine._pcm = mix
+                # Without AI stems, fall back to mix + live STFT focus mode
+                pcm, fm = engine._select_active_pcm_locked(replace(default_state(), focus_mode=AudioFocus.VOICE_ONLY))
+                self.assertIs(pcm, mix)
+                self.assertEqual(fm, AudioFocus.VOICE_ONLY)
+
+                # With AI stems loaded, swap directly and return FULL so C DSP doesn't double-filter
+                engine._stem_inst = inst
+                engine._stem_vocal = vocal
+                engine._stem_music = music
+
+                pcm, fm = engine._select_active_pcm_locked(replace(default_state(), focus_mode=AudioFocus.FULL))
+                self.assertIs(pcm, mix)
+                self.assertEqual(fm, AudioFocus.FULL)
+
+                pcm, fm = engine._select_active_pcm_locked(replace(default_state(), focus_mode=AudioFocus.VOICE_ONLY))
+                self.assertIs(pcm, vocal)
+                self.assertEqual(fm, AudioFocus.FULL)
+
+                pcm, fm = engine._select_active_pcm_locked(replace(default_state(), focus_mode=AudioFocus.INSTRUMENTS_ONLY))
+                self.assertIs(pcm, inst)
+                self.assertEqual(fm, AudioFocus.FULL)
+
+                pcm, fm = engine._select_active_pcm_locked(replace(default_state(), focus_mode=AudioFocus.MUSIC_ONLY))
+                self.assertIs(pcm, music)
+                self.assertEqual(fm, AudioFocus.FULL)
+
+                # Bypassed engine always returns original mix
+                pcm, fm = engine._select_active_pcm_locked(replace(default_state(), enabled=False, focus_mode=AudioFocus.VOICE_ONLY))
+                self.assertIs(pcm, mix)
+                self.assertEqual(fm, AudioFocus.VOICE_ONLY)
+        finally:
+            engine.shutdown()
+
+
+class TestLiveAiStreaming(unittest.TestCase):
+    def test_ring_buffer_bounded_wraparound_and_clear(self):
+        from prudhvi_audiofx.live_ai import _StereoRingBuffer
+
+        rb = _StereoRingBuffer(10)
+        a = np.arange(1, 7, dtype=np.float32)[:, None].repeat(2, axis=1)
+        b = np.arange(7, 15, dtype=np.float32)[:, None].repeat(2, axis=1)
+        self.assertEqual(rb.push(a), 0)
+        self.assertEqual(len(rb), 6)
+        # Overflow drops oldest 4 frames (1..4), keeping 5..14
+        self.assertEqual(rb.push(b), 4)
+        self.assertEqual(len(rb), 10)
+        out = rb.pop(10)
+        np.testing.assert_array_equal(out[:, 0], np.arange(5, 15, dtype=np.float32))
+        self.assertEqual(len(rb), 0)
+        rb.push(a)
+        rb.clear()
+        self.assertEqual(len(rb), 0)
+
+    def test_live_ai_buffering_separation_silence_skip_and_stem_switch(self):
+        from prudhvi_audiofx.ai_separator import CHUNK_SIZE
+        from prudhvi_audiofx.live_ai import LiveAiSeparator
+
+        calls = {"n": 0}
+
+        def fake_infer(chunk_2xN: np.ndarray) -> np.ndarray:
+            calls["n"] += 1
+            # Return 25% of mix as "instrumental", so 75% becomes "vocal"
+            return (chunk_2xN * 0.25).astype(np.float32)
+
+        tags: list[str] = []
+        live = LiveAiSeparator(
+            status_cb=lambda tag, _msg: tags.append(tag),
+            infer_fn=fake_infer,
+        )
+        try:
+            # Feed silence first -> silence fast-path must skip infer_fn completely
+            sil_block = np.zeros((4096, 2), dtype=np.float32)
+            pushed = 0
+            while pushed < CHUNK_SIZE + 16384:
+                out, used, tag = live.process_block(sil_block, 44100, AudioFocus.INSTRUMENTS_ONLY)
+                self.assertEqual(out.shape, sil_block.shape)
+                pushed += sil_block.shape[0]
+            deadline = time.time() + 2.0
+            while time.time() < deadline:
+                with live._lock:
+                    if len(live._inst_ring) >= 16384:
+                        break
+                time.sleep(0.01)
+            self.assertEqual(calls["n"], 0, "Silence fast-path should skip inference")
+
+            # Reset and feed real 48 kHz tone -> first chunk buffers (fallback STFT), then switches to AI Live
+            live.reset()
+            blk = np.full((8192, 2), 0.4, dtype=np.float32)
+            # Early block before a full chunk arrives must return used_ai=False cleanly
+            out0, used0, tag0 = live.process_block(blk, 48000, AudioFocus.INSTRUMENTS_ONLY)
+            self.assertFalse(used0)
+            self.assertEqual(tag0, "ai_buffering")
+            np.testing.assert_allclose(out0, blk)
+
+            # Push slightly over 1 full 44.1k chunk worth of 48k audio
+            need_48k = int(CHUNK_SIZE * 48000 / 44100) + 16384
+            sent = blk.shape[0]
+            while sent < need_48k:
+                live.process_block(blk, 48000, AudioFocus.INSTRUMENTS_ONLY)
+                sent += blk.shape[0]
+
+            deadline = time.time() + 3.0
+            while live.chunks_processed < 1 and time.time() < deadline:
+                time.sleep(0.02)
+            self.assertGreaterEqual(live.chunks_processed, 1)
+
+            # Pull INSTRUMENTS_ONLY (~0.25 * 0.4 = 0.10)
+            inst_out, used_i, tag_i = live.process_block(blk, 48000, AudioFocus.INSTRUMENTS_ONLY)
+            self.assertTrue(used_i)
+            self.assertEqual(tag_i, "ai_live")
+            self.assertAlmostEqual(float(np.mean(inst_out[2000:])), 0.10, delta=0.02)
+
+            # Switch instantly to VOICE_ONLY (~0.75 * 0.4 = 0.30)
+            voc_out, used_v, tag_v = live.process_block(blk, 48000, AudioFocus.VOICE_ONLY)
+            self.assertTrue(used_v)
+            self.assertEqual(tag_v, "ai_live")
+            self.assertAlmostEqual(float(np.mean(voc_out[2000:])), 0.30, delta=0.02)
+
+            # Switch instantly to MUSIC_ONLY (~0.10 for centered tone)
+            mus_out, used_m, _ = live.process_block(blk, 48000, AudioFocus.MUSIC_ONLY)
+            self.assertTrue(used_m)
+            self.assertAlmostEqual(float(np.mean(mus_out[2000:])), 0.10, delta=0.02)
+        finally:
+            live.shutdown()
+            live.shutdown()  # idempotent double shutdown
+
+    def test_live_ai_error_backoff_falls_back_gracefully(self):
+        from prudhvi_audiofx.ai_separator import CHUNK_SIZE
+        from prudhvi_audiofx.live_ai import LiveAiSeparator
+
+        def boom(_chunk: np.ndarray) -> np.ndarray:
+            raise RuntimeError("simulated ONNX failure")
+
+        live = LiveAiSeparator(infer_fn=boom)
+        try:
+            blk = np.full((CHUNK_SIZE, 2), 0.3, dtype=np.float32)
+            # Push enough chunks to trigger 3 consecutive errors -> automatic cooldown
+            for _ in range(4):
+                live.process_block(blk, 44100, AudioFocus.VOICE_ONLY)
+                time.sleep(0.35)
+            out, used, tag = live.process_block(np.full((512, 2), 0.3, dtype=np.float32), 44100, AudioFocus.VOICE_ONLY)
+            self.assertFalse(used)
+            self.assertEqual(tag, "ai_fallback")
+            self.assertTrue(np.all(np.isfinite(out)))
+        finally:
+            live.shutdown()
+
+    def test_live_ai_enabled_persistence_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "settings.json"
+            self.assertTrue(default_state().live_ai_enabled)
+            self.assertTrue(save_state(replace(default_state(), live_ai_enabled=False), p))
+            self.assertFalse(load_state(p).live_ai_enabled)
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            raw["live_ai_enabled"] = "true"
+            p.write_text(json.dumps(raw), encoding="utf-8")
+            self.assertTrue(load_state(p).live_ai_enabled)
+
+
+class TestAntiCrashWatchdog(unittest.TestCase):
+    def test_session_marker_clean_unclean_and_crash_loop_safe_mode(self):
+        from prudhvi_audiofx.app_entry import check_and_mark_session, clear_session_marker
+
+        with tempfile.TemporaryDirectory() as td:
+            marker = Path(td) / "crash_state.json"
+
+            # Fresh launch -> not unclean, not safe mode
+            unclean, safe = check_and_mark_session(marker)
+            self.assertFalse(unclean)
+            self.assertFalse(safe)
+            self.assertTrue(marker.is_file())
+
+            # Clean close removes marker
+            clear_session_marker(marker)
+            self.assertFalse(marker.exists())
+
+            # Normal crash after running >15s -> unclean=True, safe_mode=False (preserves prefs)
+            marker.write_text(
+                json.dumps({"active": True, "started_at": time.time() - 120.0, "crash_streak": 0}),
+                encoding="utf-8",
+            )
+            unclean, safe = check_and_mark_session(marker)
+            self.assertTrue(unclean)
+            self.assertFalse(safe)
+
+            # Rapid crash <15s after launch -> triggers safe_mode=True to break crash loops
+            marker.write_text(
+                json.dumps({"active": True, "started_at": time.time() - 2.0, "crash_streak": 1}),
+                encoding="utf-8",
+            )
+            unclean, safe = check_and_mark_session(marker)
+            self.assertTrue(unclean)
+            self.assertTrue(safe)
+            data = json.loads(marker.read_text(encoding="utf-8"))
+            self.assertEqual(data["crash_streak"], 2)
 
 
 if __name__ == "__main__":

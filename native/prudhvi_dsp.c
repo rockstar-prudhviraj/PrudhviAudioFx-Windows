@@ -19,6 +19,10 @@
 #define NUM_COMBS 4
 #define NUM_SPECTRUM_BANDS 24
 #define DENORMAL_EPS 1.0e-20f
+#define STFT_SIZE 2048
+#define STFT_HALF (STFT_SIZE / 2)
+#define STFT_HOP 512
+#define STFT_BINS (STFT_HALF + 1)
 
 typedef struct {
     int enabled;
@@ -36,6 +40,7 @@ typedef struct {
     float reverb_scale;
     float playback_speed;
     float master_volume;
+    int focus_mode;        /* 0=Full, 1=Only Voice, 2=Only Instruments, 3=Only Music */
 } DspParams;
 
 typedef struct {
@@ -75,6 +80,22 @@ typedef struct {
     float damp_store_l[NUM_COMBS];
     float damp_store_r[NUM_COMBS];
     int reverb_was_active;
+
+    /* Real-time 2048-pt STFT Spectral Panning Mask (75% overlap Hann OLA) */
+    float stft_win[STFT_SIZE];
+    float stft_in_l[STFT_SIZE];
+    float stft_in_r[STFT_SIZE];
+    float stft_out_l[STFT_SIZE];
+    float stft_out_r[STFT_SIZE];
+    float stft_re_l[STFT_SIZE];
+    float stft_im_l[STFT_SIZE];
+    float stft_re_r[STFT_SIZE];
+    float stft_im_r[STFT_SIZE];
+    float stft_mask_m[STFT_BINS];
+    float stft_mask_s[STFT_BINS];
+    int stft_pos;
+    int stft_last_mode;
+    int focus_was_active;
 
     /* 8D orbit phase */
     double orbit_phase;
@@ -134,6 +155,175 @@ static void clear_pitch_buffers(DspContext *ctx) {
     memset(ctx->pitch_buf_r, 0, sizeof(ctx->pitch_buf_r));
     ctx->pitch_write_idx = 0;
     ctx->pitch_phase = 0.0;
+}
+
+static void clear_focus_states(DspContext *ctx) {
+    memset(ctx->stft_in_l, 0, sizeof(ctx->stft_in_l));
+    memset(ctx->stft_in_r, 0, sizeof(ctx->stft_in_r));
+    memset(ctx->stft_out_l, 0, sizeof(ctx->stft_out_l));
+    memset(ctx->stft_out_r, 0, sizeof(ctx->stft_out_r));
+    for (int k = 0; k < STFT_BINS; k++) {
+        ctx->stft_mask_m[k] = 1.0f;
+        ctx->stft_mask_s[k] = 1.0f;
+    }
+    ctx->stft_pos = 0;
+    ctx->stft_last_mode = 0;
+}
+
+/* Iterative radix-2 Cooley-Tukey FFT (in-place, zero allocations) */
+static void fft_radix2(float *re, float *im, int n, int inverse) {
+    int j = 0;
+    for (int i = 1; i < n; i++) {
+        int bit = n >> 1;
+        while (j & bit) {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if (i < j) {
+            float tr = re[i]; re[i] = re[j]; re[j] = tr;
+            float ti = im[i]; im[i] = im[j]; im[j] = ti;
+        }
+    }
+    for (int len = 2; len <= n; len <<= 1) {
+        double ang = (inverse ? 2.0 : -2.0) * M_PI / (double)len;
+        float wlen_r = (float)cos(ang);
+        float wlen_i = (float)sin(ang);
+        int half = len >> 1;
+        for (int i = 0; i < n; i += len) {
+            float wr = 1.0f;
+            float wi = 0.0f;
+            for (int k = 0; k < half; k++) {
+                float ur = re[i + k];
+                float ui = im[i + k];
+                float vr = re[i + k + half] * wr - im[i + k + half] * wi;
+                float vi = re[i + k + half] * wi + im[i + k + half] * wr;
+                re[i + k] = ur + vr;
+                im[i + k] = ui + vi;
+                re[i + k + half] = ur - vr;
+                im[i + k + half] = ui - vi;
+                float nwr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = nwr;
+            }
+        }
+    }
+    if (inverse) {
+        float inv_n = 1.0f / (float)n;
+        for (int i = 0; i < n; i++) {
+            re[i] *= inv_n;
+            im[i] *= inv_n;
+        }
+    }
+}
+
+static inline float smooth_ramp(float x, float edge0, float edge1) {
+    if (edge1 <= edge0) return x >= edge1 ? 1.0f : 0.0f;
+    float t = clampf((x - edge0) / (edge1 - edge0), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static void process_stft_frame(DspContext *ctx, int focus_mode) {
+    const float sr = (float)(ctx->sample_rate < 8000 ? 8000 : ctx->sample_rate);
+    const float bin_hz = sr / (float)STFT_SIZE;
+
+    for (int i = 0; i < STFT_SIZE; i++) {
+        float w = ctx->stft_win[i];
+        ctx->stft_re_l[i] = flush_denormal(ctx->stft_in_l[i]) * w;
+        ctx->stft_im_l[i] = 0.0f;
+        ctx->stft_re_r[i] = flush_denormal(ctx->stft_in_r[i]) * w;
+        ctx->stft_im_r[i] = 0.0f;
+    }
+
+    fft_radix2(ctx->stft_re_l, ctx->stft_im_l, STFT_SIZE, 0);
+    fft_radix2(ctx->stft_re_r, ctx->stft_im_r, STFT_SIZE, 0);
+
+    for (int k = 0; k < STFT_BINS; k++) {
+        float f = (float)k * bin_hz;
+        float lr = ctx->stft_re_l[k];
+        float li = ctx->stft_im_l[k];
+        float rr = ctx->stft_re_r[k];
+        float ri = ctx->stft_im_r[k];
+
+        float mr = 0.5f * (lr + rr);
+        float mi = 0.5f * (li + ri);
+        float sr_re = 0.5f * (lr - rr);
+        float sr_im = 0.5f * (li - ri);
+
+        float mid_e = mr * mr + mi * mi;
+        float side_e = sr_re * sr_re + sr_im * sr_im;
+        float c = mid_e / (mid_e + side_e + 1.0e-12f);
+
+        float target_m = 1.0f;
+        float target_s = 1.0f;
+
+        if (focus_mode == 1) {
+            /* Only Voice: isolate strictly center-panned vocal bins (95-7800 Hz), cut side & bass heavily */
+            float low_in = smooth_ramp(f, 95.0f, 185.0f);
+            float high_out = 1.0f - smooth_ramp(f, 4800.0f, 8200.0f);
+            float v_env = low_in * high_out;
+            float c_sharp = c * c;
+            c_sharp = c_sharp * c_sharp; /* c^4 sharp center gate */
+            target_m = 0.012f + 1.32f * v_env * c_sharp;
+            target_s = 0.015f; /* ~-36.5 dB stereo instrument suppression */
+        } else if (focus_mode == 2) {
+            /* Only Instruments: aggressive center vocal bin removal (85-10500 Hz), keep bass/air/stereo */
+            float v_env = smooth_ramp(f, 85.0f, 160.0f) * (1.0f - smooth_ramp(f, 7500.0f, 10500.0f));
+            float kill = (c > 0.30f) ? powf(clampf((c - 0.30f) / 0.70f, 0.0f, 1.0f), 0.70f) : 0.0f;
+            float bass_keep = 1.06f - 0.06f * smooth_ramp(f, 120.0f, 220.0f);
+            target_m = bass_keep * (1.0f - v_env * 0.992f * kill);
+            if (target_m < 0.008f) target_m = 0.008f; /* up to -42 dB vocal notch */
+            target_s = 1.20f;
+        } else if (focus_mode == 3) {
+            /* Only Music: rich bass + wide stereo music, strong lead vocal suppression (150-6500 Hz) */
+            float v_env = smooth_ramp(f, 145.0f, 260.0f) * (1.0f - smooth_ramp(f, 5200.0f, 7800.0f));
+            float kill = (c > 0.38f) ? powf(clampf((c - 0.38f) / 0.62f, 0.0f, 1.0f), 0.85f) : 0.0f;
+            float bass_warm = 1.15f - 0.15f * smooth_ramp(f, 130.0f, 260.0f);
+            float air_lift = 1.0f + 0.08f * smooth_ramp(f, 7000.0f, 12000.0f);
+            target_m = bass_warm * air_lift * (1.0f - v_env * 0.955f * kill);
+            if (target_m < 0.035f) target_m = 0.035f; /* ~-29 dB lead vocal cut */
+            target_s = 1.26f;
+        }
+
+        /* Temporal smoothing prevents watery musical noise while staying snappy */
+        float gm = flush_denormal(ctx->stft_mask_m[k] * 0.42f + target_m * 0.58f);
+        float gs = flush_denormal(ctx->stft_mask_s[k] * 0.42f + target_s * 0.58f);
+        ctx->stft_mask_m[k] = gm;
+        ctx->stft_mask_s[k] = gs;
+
+        float omr = mr * gm;
+        float omi = mi * gm;
+        float osr = sr_re * gs;
+        float osi = sr_im * gs;
+
+        float olr = omr + osr;
+        float oli = omi + osi;
+        float orr = omr - osr;
+        float ori = omi - osi;
+
+        ctx->stft_re_l[k] = olr;
+        ctx->stft_im_l[k] = oli;
+        ctx->stft_re_r[k] = orr;
+        ctx->stft_im_r[k] = ori;
+        if (k > 0 && k < STFT_HALF) {
+            int mk = STFT_SIZE - k;
+            ctx->stft_re_l[mk] = olr;
+            ctx->stft_im_l[mk] = -oli;
+            ctx->stft_re_r[mk] = orr;
+            ctx->stft_im_r[mk] = -ori;
+        }
+    }
+
+    fft_radix2(ctx->stft_re_l, ctx->stft_im_l, STFT_SIZE, 1);
+    fft_radix2(ctx->stft_re_r, ctx->stft_im_r, STFT_SIZE, 1);
+
+    /* Overlap-add with 75%-overlap Hann normalization (1 / 1.5 = 2/3) */
+    const float ola_norm = 2.0f / 3.0f;
+    for (int i = 0; i < STFT_SIZE; i++) {
+        float w = ctx->stft_win[i] * ola_norm;
+        ctx->stft_out_l[i] = flush_denormal(ctx->stft_out_l[i] + ctx->stft_re_l[i] * w);
+        ctx->stft_out_r[i] = flush_denormal(ctx->stft_out_r[i] + ctx->stft_re_r[i] * w);
+    }
 }
 
 static void biquad_identity(Biquad *bq) {
@@ -321,6 +511,15 @@ DSP_EXPORT DspContext *dsp_create(int sample_rate) {
     ctx->sample_rate = sample_rate;
     ctx->sr_scale = (float)sample_rate / 44100.0f;
 
+    /* Exact periodic Hann window for 75%-overlap STFT perfect reconstruction */
+    for (int i = 0; i < STFT_SIZE; i++) {
+        ctx->stft_win[i] = 0.5f * (1.0f - cosf(2.0f * (float)M_PI * (float)i / (float)STFT_SIZE));
+    }
+    for (int k = 0; k < STFT_BINS; k++) {
+        ctx->stft_mask_m[k] = 1.0f;
+        ctx->stft_mask_s[k] = 1.0f;
+    }
+
     biquad_identity(&ctx->eq_low);
     biquad_identity(&ctx->eq_mid);
     biquad_identity(&ctx->eq_high);
@@ -367,6 +566,9 @@ DSP_EXPORT void dsp_reset(DspContext *ctx) {
     clear_reverb_buffers(ctx);
     ctx->reverb_was_active = 0;
 
+    clear_focus_states(ctx);
+    ctx->focus_was_active = 0;
+
     memset(ctx->band_lp_state, 0, sizeof(ctx->band_lp_state));
     memset(ctx->band_peaks, 0, sizeof(ctx->band_peaks));
     ctx->rms_left = 0.0f;
@@ -408,11 +610,13 @@ DSP_EXPORT void dsp_process_stereo_f32(
     const float dry = 1.0f - (wet * 0.45f);
     const float speed = clampf(params->playback_speed, 0.65f, 1.35f);
     const float master_vol = clampf(params->master_volume, 0.0f, 1.5f);
+    const int focus_mode = (params->focus_mode >= 1 && params->focus_mode <= 3) ? params->focus_mode : 0;
 
     const int pitch_active = enabled && (fabsf(speed - 1.0f) >= 0.01f);
     const int reverb_active = enabled && (wet > 0.01f);
     const int spatial_active = enabled && (surround_3d > 0);
     const int eight_d_active = enabled && (eight_d != 0);
+    const int focus_active = enabled && (focus_mode != 0);
     const float loud_gain = (enabled && loudness_mb > 0) ? powf(10.0f, (float)loudness_mb / 2000.0f) : 1.0f;
 
     /* Flush stale delay buffers when effects toggle on/off so old audio never pops back in */
@@ -425,6 +629,18 @@ DSP_EXPORT void dsp_process_stereo_f32(
         clear_reverb_buffers(ctx);
     }
     ctx->reverb_was_active = reverb_active;
+
+    if (!focus_active && ctx->focus_was_active) {
+        clear_focus_states(ctx);
+    } else if (focus_active && focus_mode != ctx->stft_last_mode) {
+        /* Reset mask smoothing on mode change so new separation engages immediately */
+        for (int k = 0; k < STFT_BINS; k++) {
+            ctx->stft_mask_m[k] = 1.0f;
+            ctx->stft_mask_s[k] = 1.0f;
+        }
+        ctx->stft_last_mode = focus_mode;
+    }
+    ctx->focus_was_active = focus_active;
 
     const double dp = pitch_active ? (1.0 - (double)speed) / (double)GRAIN_SIZE : 0.0;
     const double orbit_step = eight_d_active
@@ -467,6 +683,28 @@ DSP_EXPORT void dsp_process_stereo_f32(
         float right = finite_or(interleaved[i * 2 + 1], 0.0f);
 
         if (enabled) {
+            /* 0) Audio Focus: Real-time 2048-pt STFT Spectral Panning Mask */
+            if (focus_active) {
+                int p = ctx->stft_pos;
+                ctx->stft_in_l[STFT_SIZE - STFT_HOP + p] = finite_or(left, 0.0f);
+                ctx->stft_in_r[STFT_SIZE - STFT_HOP + p] = finite_or(right, 0.0f);
+                left = ctx->stft_out_l[p];
+                right = ctx->stft_out_r[p];
+                p++;
+                if (p >= STFT_HOP) {
+                    /* Shift output buffer first, then overlap-add completed frame so [0..511] has all 4 overlaps */
+                    memmove(ctx->stft_out_l, ctx->stft_out_l + STFT_HOP, (STFT_SIZE - STFT_HOP) * sizeof(float));
+                    memmove(ctx->stft_out_r, ctx->stft_out_r + STFT_HOP, (STFT_SIZE - STFT_HOP) * sizeof(float));
+                    memset(ctx->stft_out_l + (STFT_SIZE - STFT_HOP), 0, STFT_HOP * sizeof(float));
+                    memset(ctx->stft_out_r + (STFT_SIZE - STFT_HOP), 0, STFT_HOP * sizeof(float));
+                    process_stft_frame(ctx, focus_mode);
+                    memmove(ctx->stft_in_l, ctx->stft_in_l + STFT_HOP, (STFT_SIZE - STFT_HOP) * sizeof(float));
+                    memmove(ctx->stft_in_r, ctx->stft_in_r + STFT_HOP, (STFT_SIZE - STFT_HOP) * sizeof(float));
+                    p = 0;
+                }
+                ctx->stft_pos = p;
+            }
+
             /* 1) 3-band EQ (Bass low-shelf, Mid peak, Treble high-shelf) */
             biquad_process_stereo(&ctx->eq_low, &left, &right);
             biquad_process_stereo(&ctx->eq_mid, &left, &right);
