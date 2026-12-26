@@ -65,7 +65,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name="PrudhviAudioFx-Windows-v1.2",
+    name="PrudhviAudioFx-Windows-v1.3",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

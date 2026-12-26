@@ -186,7 +186,8 @@ class AudioEngine(QObject):
             or old.auto_route_all_apps != safe.auto_route_all_apps
         )
         if routing_changed and self._capture_running and not self._shutting_down:
-            self.restart_capture()
+            if threading.current_thread() is not self._capture_thread:
+                self.restart_capture()
 
     def get_routing_summary(self, loopbacks: Optional[List[AudioDeviceInfo]] = None, outputs: Optional[List[AudioDeviceInfo]] = None) -> tuple[bool, str, str]:
         """Return (has_virtual_sink, best_loopback_name, best_output_name)."""
@@ -619,20 +620,42 @@ class AudioEngine(QObject):
 
         last_err = None
         for idx in candidates:
-            try:
-                kwargs = dict(
-                    format=pyaudio.paFloat32,
-                    channels=2,
-                    rate=sample_rate,
-                    output=True,
-                    frames_per_buffer=BLOCK_FRAMES,
-                )
+            dev_ch = 2
+            if idx is not None:
+                try:
+                    info = p.get_device_info_by_index(idx)
+                    dev_ch = max(1, int(info.get("maxOutputChannels", 2)))
+                    sr_native = int(info.get("defaultSampleRate", sample_rate)) or sample_rate
+                except Exception:
+                    sr_native = sample_rate
+            else:
+                sr_native = sample_rate
+
+            # Try preferred rate first, then device native rate
+            sr_candidates = [sample_rate] if sr_native == sample_rate else [sample_rate, sr_native]
+            for sr_try in sr_candidates:
                 if idx is not None:
-                    kwargs["output_device_index"] = idx
-                stream = p.open(**kwargs)
-                return stream, idx
-            except Exception as exc:
-                last_err = exc
+                    try:
+                        stream, out_ch, _dtype, is_int16 = self._open_wasapi_stream_with_fallback(
+                            p, idx, False, sr_try, dev_ch
+                        )
+                        return stream, idx, sr_try, out_ch, is_int16
+                    except Exception as exc:
+                        last_err = exc
+                else:
+                    for ch_try in (2, 1):
+                        for pa_fmt, is_int16 in ((pyaudio.paFloat32, False), (pyaudio.paInt16, True)):
+                            try:
+                                stream = p.open(
+                                    format=pa_fmt,
+                                    channels=ch_try,
+                                    rate=sr_try,
+                                    output=True,
+                                    frames_per_buffer=BLOCK_FRAMES,
+                                )
+                                return stream, None, sr_try, ch_try, is_int16
+                            except Exception as exc:
+                                last_err = exc
         raise RuntimeError(f"Unable to open audio output: {last_err}")
 
     def _player_loop(self, gen: int, stop_evt: threading.Event) -> None:
@@ -646,7 +669,9 @@ class AudioEngine(QObject):
             with _PORTAUDIO_LOCK:
                 p = pyaudio.PyAudio()
                 state0 = self.get_state()
-                stream, _idx = self._open_output_stream(p, state0.output_device_name, TARGET_SAMPLE_RATE)
+                stream, _idx, out_sr, out_ch, out_is_int16 = self._open_output_stream(
+                    p, state0.output_device_name, TARGET_SAMPLE_RATE
+                )
 
             with self._dsp_lock:
                 self._dsp.reset()
@@ -654,6 +679,15 @@ class AudioEngine(QObject):
             last_pos_emit = 0.0
             reopened_once = False
             self.status_changed.emit(f"Playing {self._track_name}", "live")
+
+            def _encode_out(
+                stereo_blk: np.ndarray, src_sr: int, cur_out_sr: int, cur_out_ch: int, cur_is_i16: bool
+            ) -> bytes:
+                data = self._resample_linear(stereo_blk, src_sr, cur_out_sr) if cur_out_sr != src_sr else stereo_blk
+                shaped = self._upmix_from_stereo(data, cur_out_ch)
+                if cur_is_i16:
+                    return np.clip(shaped * 32767.0, -32768.0, 32767.0).astype(np.int16).tobytes()
+                return shaped.tobytes()
 
             while not stop_evt.is_set():
                 state = self.get_state()
@@ -700,13 +734,13 @@ class AudioEngine(QObject):
                     self._meter_snapshot = self._dsp.get_meters()
 
                 try:
-                    stream.write(block.tobytes())
+                    stream.write(_encode_out(block, sr, out_sr, out_ch, out_is_int16))
                     reopened_once = False
                 except Exception as write_exc:
                     if stop_evt.is_set() or reopened_once:
                         raise
                     reopened_once = True
-                    LOGGER.warning("Audio output interrupted; reopening default output: %s", write_exc)
+                    LOGGER.warning("Audio output interrupted; refreshing PortAudio and reopening default output: %s", write_exc)
                     self.status_changed.emit("Audio output changed — reconnecting...", "warn")
                     with _PORTAUDIO_LOCK:
                         try:
@@ -714,8 +748,17 @@ class AudioEngine(QObject):
                             stream.close()
                         except Exception:
                             pass
-                        stream, _idx = self._open_output_stream(p, "", TARGET_SAMPLE_RATE)
-                    stream.write(block.tobytes())
+                        stream = None
+                        try:
+                            if p is not None:
+                                p.terminate()
+                        except Exception:
+                            pass
+                        p = pyaudio.PyAudio()
+                        stream, _idx, out_sr, out_ch, out_is_int16 = self._open_output_stream(
+                            p, "", TARGET_SAMPLE_RATE
+                        )
+                    stream.write(_encode_out(block, sr, out_sr, out_ch, out_is_int16))
 
                 now = time.monotonic()
                 if now - last_pos_emit >= 0.12:
@@ -988,14 +1031,27 @@ class AudioEngine(QObject):
 
                     last_audio_ts = time.monotonic()
                     silent_block = np.zeros((BLOCK_FRAMES, 2), dtype=np.float32)
+                    consecutive_avail_errors = 0
 
                     while not stop_evt.is_set():
                         try:
                             avail = in_stream.get_read_available()
-                        except Exception:
-                            avail = 0
+                        except Exception as avail_exc:
+                            consecutive_avail_errors += 1
+                            if consecutive_avail_errors >= 12:
+                                raise RuntimeError(f"Capture device unavailable: {avail_exc}")
+                            stop_evt.wait(0.02)
+                            continue
 
-                        if avail <= 0:
+                        if avail < 0:
+                            consecutive_avail_errors += 1
+                            if consecutive_avail_errors >= 12:
+                                raise RuntimeError(f"Capture stream error code: {avail}")
+                            stop_evt.wait(0.02)
+                            continue
+                        consecutive_avail_errors = 0
+
+                        if avail == 0:
                             # Smoothly fade reverb tail & spectrum meters during silence without blocking stop_evt!
                             if time.monotonic() - last_audio_ts > 0.06:
                                 work = silent_block.copy()

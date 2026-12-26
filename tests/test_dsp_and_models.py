@@ -494,6 +494,64 @@ class TestEngineHardening(unittest.TestCase):
             p.write_text(json.dumps(raw), encoding="utf-8")
             self.assertTrue(load_state(p).auto_route_all_apps)
 
+    def test_open_output_stream_falls_back_rate_channels_and_int16(self):
+        import prudhvi_audiofx.audio_engine as ae_mod
+
+        class FakeStream:
+            pass
+
+        class FakePyAudio:
+            def __init__(self):
+                self.attempts = []
+
+            def get_host_api_info_by_type(self, _api):
+                return {"defaultOutputDevice": 7}
+
+            def get_device_info_by_index(self, idx):
+                return {"index": idx, "maxOutputChannels": 1, "defaultSampleRate": 44100.0, "name": "Mono BT"}
+
+            def get_default_output_device_info(self):
+                return {"index": 7, "maxOutputChannels": 1, "defaultSampleRate": 44100.0, "name": "Mono BT"}
+
+            def open(self, **kwargs):
+                self.attempts.append((kwargs.get("rate"), kwargs.get("channels"), kwargs.get("format")))
+                if (
+                    kwargs.get("rate") == 44100
+                    and kwargs.get("channels") == 1
+                    and kwargs.get("format") == ae_mod.pyaudio.paInt16
+                ):
+                    return FakeStream()
+                raise OSError("Unsupported format")
+
+        engine = AudioEngine(default_state())
+        try:
+            fake = FakePyAudio()
+            stream, idx, out_sr, out_ch, is_i16 = engine._open_output_stream(fake, "", 48000)
+            self.assertIsInstance(stream, FakeStream)
+            self.assertEqual((idx, out_sr, out_ch, is_i16), (7, 44100, 1, True))
+        finally:
+            engine.shutdown()
+
+    def test_update_state_guards_self_capture_thread_restart(self):
+        import threading
+
+        engine = AudioEngine(default_state())
+        calls = []
+        engine.restart_capture = lambda: calls.append("restarted")
+        try:
+            engine._capture_running = True
+            engine._shutting_down = False
+            engine._capture_thread = threading.current_thread()
+            engine.update_state(replace(default_state(), auto_route_all_apps=False))
+            self.assertEqual(calls, [])
+
+            engine._capture_thread = threading.Thread(target=lambda: None)
+            engine.update_state(replace(default_state(), auto_route_all_apps=True))
+            self.assertEqual(calls, ["restarted"])
+        finally:
+            engine._capture_running = False
+            engine.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()

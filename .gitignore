@@ -8,3 +8,9 @@ dist/
 *.log
 *.wav
 !docs/**/*.wav
+*.pfx
+*.p12
+*.key
+*.pem
+restore_audio.json
+signing/
