@@ -851,6 +851,29 @@ class TestAntiCrashWatchdog(unittest.TestCase):
             data = json.loads(marker.read_text(encoding="utf-8"))
             self.assertEqual(data["crash_streak"], 2)
 
+    def test_window_controls_persistence_and_bounds(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "settings.json"
+            s = replace(
+                default_state(),
+                close_to_tray=True,
+                always_on_top=True,
+                window_width=1360,
+                window_height=840,
+                window_maximized=True,
+            )
+            self.assertTrue(save_state(s, p))
+            loaded = load_state(p)
+            self.assertTrue(loaded.close_to_tray)
+            self.assertTrue(loaded.always_on_top)
+            self.assertEqual((loaded.window_width, loaded.window_height), (1360, 840))
+            self.assertTrue(loaded.window_maximized)
+
+            # Out-of-bounds dimensions clamp cleanly to safe minimum/maximum
+            clamped = replace(default_state(), window_width=100, window_height=99999).sanitized()
+            self.assertEqual(clamped.window_width, 800)
+            self.assertEqual(clamped.window_height, 2160)
+
 
 if __name__ == "__main__":
     unittest.main()

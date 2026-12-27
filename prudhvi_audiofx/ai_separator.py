@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import shutil
 import threading
 import urllib.request
 from pathlib import Path
@@ -77,6 +78,14 @@ def ensure_model_downloaded(
         return target
 
     target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        free_bytes = shutil.disk_usage(str(target.parent)).free
+        min_bytes = 120 * 1024 * 1024
+        if free_bytes < min_bytes:
+            free_mb = free_bytes / (1024 * 1024)
+            raise RuntimeError(f"Need at least 120 MB free disk space to download the AI model ({free_mb:.0f} MB available).")
+    except OSError:
+        pass
     tmp = target.with_suffix(".onnx.tmp")
     last_err: Optional[Exception] = None
 
@@ -84,7 +93,7 @@ def ensure_model_downloaded(
         try:
             if progress_cb:
                 progress_cb(2, "Downloading AI Stem Model (66 MB, one-time)...")
-            req = urllib.request.Request(url, headers={"User-Agent": "PrudhviAudioFx/1.2"})
+            req = urllib.request.Request(url, headers={"User-Agent": "PrudhviAudioFx/1.3.0"})
             with urllib.request.urlopen(req, timeout=45) as resp:
                 total = int(resp.headers.get("Content-Length", "0") or 0)
                 done = 0

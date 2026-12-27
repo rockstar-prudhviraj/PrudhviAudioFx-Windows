@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QEvent, Qt, QTimer
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -114,14 +114,18 @@ class StudioWindow(QMainWindow):
         self._dur_sec: float = 0.0
         self._seeking: bool = False
         self._shutting_down: bool = False
+        self._force_quit: bool = False
+        self._tray_hint_shown: bool = False
         self._full_track_name: str = ""
         self._saved_capture_name: str = self._state.capture_device_name
         self._saved_output_name: str = self._state.output_device_name
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION} — {APP_EDITION}")
         self.setWindowIcon(load_qt_icon())
-        self.resize(1100, 760)
-        self.setMinimumSize(940, 640)
+        self.setMinimumSize(800, 560)
+        self._apply_saved_window_geometry()
+        if self._state.always_on_top:
+            self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, True)
         self.setAcceptDrops(True)
 
         self.engine = AudioEngine(self._state, self)
@@ -221,6 +225,37 @@ class StudioWindow(QMainWindow):
         self._power_btn = GlowPowerButton()
         self._power_btn.toggled.connect(self._toggle_power)
         row.addWidget(self._power_btn)
+
+        # Compact in-app window controls (native OS frame remains active for drag/snap/resize)
+        win_ctrl = QHBoxLayout()
+        win_ctrl.setSpacing(4)
+        self._btn_win_min = QPushButton("—")
+        self._btn_win_min.setFixedSize(28, 28)
+        self._btn_win_min.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_win_min.setToolTip("Minimize window to taskbar")
+        self._btn_win_min.clicked.connect(self.showMinimized)
+
+        self._btn_win_max = QPushButton("□")
+        self._btn_win_max.setFixedSize(28, 28)
+        self._btn_win_max.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_win_max.setToolTip("Maximize / Restore window")
+        self._btn_win_max.clicked.connect(self._toggle_maximize)
+
+        self._btn_win_resize = QPushButton("⤢")
+        self._btn_win_resize.setFixedSize(28, 28)
+        self._btn_win_resize.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_win_resize.setToolTip("Resize presets, Always on Top & Tray options")
+        self._btn_win_resize.clicked.connect(self._show_resize_menu)
+
+        self._btn_win_close = QPushButton("✕")
+        self._btn_win_close.setFixedSize(28, 28)
+        self._btn_win_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_win_close.setToolTip("Close window (minimizes to tray if enabled in System tab)")
+        self._btn_win_close.clicked.connect(self.close)
+
+        for wb in (self._btn_win_min, self._btn_win_max, self._btn_win_resize, self._btn_win_close):
+            win_ctrl.addWidget(wb)
+        row.addLayout(win_ctrl)
         return row
 
     def _build_tab_bar(self) -> QFrame:
@@ -718,6 +753,69 @@ class StudioWindow(QMainWindow):
         tl.addLayout(trow)
         lay.addWidget(th_card)
 
+        # Window & Tray Controls card
+        win_card = StudioCard(radius=18)
+        wl = QVBoxLayout(win_card)
+        wl.setContentsMargins(20, 16, 20, 16)
+        wl.setSpacing(10)
+        whdr = QHBoxLayout()
+        wt = QLabel("Window & Tray Controls")
+        wt.setStyleSheet(f"color: {STUDIO_TEXT_PRIMARY}; font-size: 14px; font-weight: 800; border: none; background: transparent;")
+        whdr.addWidget(wt)
+        whdr.addStretch()
+        wsub = QLabel("Drag borders to freely resize • Size & state saved automatically")
+        wsub.setStyleSheet(f"color: {STUDIO_TEXT_SECONDARY}; font-size: 11px; border: none; background: transparent;")
+        whdr.addWidget(wsub)
+        wl.addLayout(whdr)
+
+        wrow1 = QHBoxLayout()
+        wrow1.setSpacing(8)
+        self._btn_size_compact = QPushButton("Compact (840×580)")
+        self._btn_size_compact.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_size_compact.clicked.connect(lambda: self._resize_preset(840, 580))
+        self._btn_size_std = QPushButton("Standard (1100×760)")
+        self._btn_size_std.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_size_std.clicked.connect(lambda: self._resize_preset(1100, 760))
+        self._btn_size_wide = QPushButton("Wide (1360×840)")
+        self._btn_size_wide.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_size_wide.clicked.connect(lambda: self._resize_preset(1360, 840))
+        self._btn_win_max_tab = QPushButton("Maximize / Restore")
+        self._btn_win_max_tab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_win_max_tab.clicked.connect(self._toggle_maximize)
+        for b in (self._btn_size_compact, self._btn_size_std, self._btn_size_wide, self._btn_win_max_tab):
+            b.setMinimumHeight(32)
+            wrow1.addWidget(b, 1)
+        wl.addLayout(wrow1)
+
+        wrow2 = QHBoxLayout()
+        wrow2.setSpacing(8)
+        self._btn_tray_close_opt = QPushButton("Close to Tray: OFF")
+        self._btn_tray_close_opt.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_tray_close_opt.clicked.connect(self._toggle_close_to_tray)
+        self._btn_ontop_opt = QPushButton("Always on Top: OFF")
+        self._btn_ontop_opt.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_ontop_opt.clicked.connect(self._toggle_always_on_top)
+        self._btn_min_tab = QPushButton("Minimize")
+        self._btn_min_tab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_min_tab.clicked.connect(self.showMinimized)
+        self._btn_hide_tray_tab = QPushButton("Hide to Tray")
+        self._btn_hide_tray_tab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_hide_tray_tab.clicked.connect(self._hide_to_tray)
+        self._btn_quit_tab = QPushButton("Close & Exit")
+        self._btn_quit_tab.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._btn_quit_tab.clicked.connect(self._quit_app)
+        for b in (
+            self._btn_tray_close_opt,
+            self._btn_ontop_opt,
+            self._btn_min_tab,
+            self._btn_hide_tray_tab,
+            self._btn_quit_tab,
+        ):
+            b.setMinimumHeight(32)
+            wrow2.addWidget(b, 1)
+        wl.addLayout(wrow2)
+        lay.addWidget(win_card)
+
         # Sleep timer + About row
         bot = QHBoxLayout()
         bot.setSpacing(12)
@@ -896,30 +994,166 @@ class StudioWindow(QMainWindow):
     def _setup_tray(self) -> None:
         self._tray = QSystemTrayIcon(load_qt_icon(), self)
         menu = QMenu()
-        a_show = QAction("Open PrudhviAudioFx", self)
+        a_show = QAction("Open / Restore PrudhviAudioFx", self)
         a_show.triggered.connect(self._restore_window)
+        a_min = QAction("Minimize to Taskbar", self)
+        a_min.triggered.connect(self.showMinimized)
+        a_max = QAction("Maximize / Restore", self)
+        a_max.triggered.connect(self._toggle_maximize)
         a_fx = QAction("Toggle FX Bypass", self)
         a_fx.triggered.connect(self._toggle_power)
-        a_quit = QAction("Quit", self)
+        a_quit = QAction("Quit (Stop Audio & Exit)", self)
         a_quit.triggered.connect(self._quit_app)
         menu.addAction(a_show)
+        menu.addAction(a_min)
+        menu.addAction(a_max)
+        menu.addSeparator()
         menu.addAction(a_fx)
         menu.addSeparator()
         menu.addAction(a_quit)
         self._tray.setContextMenu(menu)
         self._tray.setToolTip(f"{APP_NAME} v{APP_VERSION}")
-        self._tray.activated.connect(lambda reason: self._restore_window() if reason == QSystemTrayIcon.ActivationReason.DoubleClick else None)
+        self._tray.activated.connect(
+            lambda reason: self._restore_window()
+            if reason == QSystemTrayIcon.ActivationReason.DoubleClick
+            else None
+        )
         if not self._headless_capture:
             self._tray.show()
 
+    def _apply_saved_window_geometry(self) -> None:
+        w = max(800, min(3840, int(self._state.window_width or 1100)))
+        h = max(560, min(2160, int(self._state.window_height or 760)))
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            w = min(w, max(800, avail.width() - 24))
+            h = min(h, max(560, avail.height() - 24))
+            self.resize(w, h)
+            x = avail.x() + max(0, (avail.width() - w) // 2)
+            y = avail.y() + max(0, (avail.height() - h) // 2)
+            self.move(x, y)
+        else:
+            self.resize(w, h)
+        if self._state.window_maximized and not self._headless_capture:
+            self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+
+    def _sync_window_geometry_to_state(self) -> None:
+        is_max = bool(self.isMaximized())
+        if is_max:
+            self._state = replace(self._state, window_maximized=True).sanitized()
+        elif not self.isMinimized() and self.isVisible():
+            self._state = replace(
+                self._state,
+                window_width=max(800, self.width()),
+                window_height=max(560, self.height()),
+                window_maximized=False,
+            ).sanitized()
+
+    def _toggle_maximize(self) -> None:
+        if self.isMaximized():
+            self.showNormal()
+        else:
+            self.showMaximized()
+        self._update_max_button_icon()
+
+    def _update_max_button_icon(self) -> None:
+        if hasattr(self, "_btn_win_max"):
+            self._btn_win_max.setText("❐" if self.isMaximized() else "□")
+
+    def _resize_preset(self, width: int, height: int) -> None:
+        if self.isMaximized() or self.isMinimized():
+            self.showNormal()
+        screen = self.screen() or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            width = min(width, max(800, avail.width() - 24))
+            height = min(height, max(560, avail.height() - 24))
+        self.resize(width, height)
+        if screen is not None:
+            avail = screen.availableGeometry()
+            self.move(
+                avail.x() + max(0, (avail.width() - width) // 2),
+                avail.y() + max(0, (avail.height() - height) // 2),
+            )
+        self._sync_window_geometry_to_state()
+        self._save_timer.start()
+        self._update_max_button_icon()
+
+    def _toggle_close_to_tray(self) -> None:
+        self._state = replace(self._state, close_to_tray=not self._state.close_to_tray).sanitized()
+        self._apply_all_ui(immediate_save=True)
+        mode = "ON (Close minimizes to tray)" if self._state.close_to_tray else "OFF (Close exits cleanly)"
+        self._on_status(f"Close to Tray: {mode}", "info")
+
+    def _toggle_always_on_top(self) -> None:
+        new_val = not self._state.always_on_top
+        self._state = replace(self._state, always_on_top=new_val).sanitized()
+        was_visible = self.isVisible()
+        self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, new_val)
+        if was_visible:
+            self.show()
+        self._apply_all_ui(immediate_save=True)
+        self._on_status(f"Always on Top: {'ON' if new_val else 'OFF'}", "info")
+
+    def _hide_to_tray(self) -> None:
+        self._sync_window_geometry_to_state()
+        self._flush_save()
+        if hasattr(self, "_anim_timer"):
+            self._anim_timer.stop()
+        self.hide()
+        if not self._tray_hint_shown and self._tray.isVisible():
+            self._tray_hint_shown = True
+            self._tray.showMessage(
+                APP_NAME,
+                "Running in the system tray — double-click the tray icon to restore.",
+                QSystemTrayIcon.MessageIcon.Information,
+                2500,
+            )
+
+    def _show_resize_menu(self) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            f"QMenu {{ background: #14182B; color: {STUDIO_TEXT_PRIMARY}; border: 1px solid rgba(255,255,255,0.16); padding: 4px; }}"
+            f"QMenu::item {{ padding: 6px 14px; border-radius: 6px; }}"
+            f"QMenu::item:selected {{ background: {self._state.theme.primary}; color: #FFFFFF; }}"
+        )
+        menu.addAction("Compact  (840 × 580)", lambda: self._resize_preset(840, 580))
+        menu.addAction("Standard (1100 × 760)", lambda: self._resize_preset(1100, 760))
+        menu.addAction("Wide     (1360 × 840)", lambda: self._resize_preset(1360, 840))
+        menu.addAction("Maximize / Restore", self._toggle_maximize)
+        menu.addSeparator()
+        a_top = QAction("Always on Top", menu)
+        a_top.setCheckable(True)
+        a_top.setChecked(self._state.always_on_top)
+        a_top.triggered.connect(self._toggle_always_on_top)
+        menu.addAction(a_top)
+        a_tray = QAction("Close Minimizes to Tray", menu)
+        a_tray.setCheckable(True)
+        a_tray.setChecked(self._state.close_to_tray)
+        a_tray.triggered.connect(self._toggle_close_to_tray)
+        menu.addAction(a_tray)
+        menu.addSeparator()
+        menu.addAction("Hide to Tray", self._hide_to_tray)
+        menu.addAction("Quit (Stop Audio & Exit)", self._quit_app)
+        menu.exec(self._btn_win_resize.mapToGlobal(self._btn_win_resize.rect().bottomLeft()))
+
     def _restore_window(self) -> None:
-        self.showNormal()
+        if self._state.window_maximized:
+            self.showMaximized()
+        else:
+            self.showNormal()
         self.activateWindow()
+        self.raise_()
+        if hasattr(self, "_anim_timer") and not self._anim_timer.isActive():
+            self._anim_timer.start()
+        self._update_max_button_icon()
 
     def _perform_shutdown(self) -> None:
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._sync_window_geometry_to_state()
         try:
             self._anim_timer.stop()
         except Exception:
@@ -933,12 +1167,43 @@ class StudioWindow(QMainWindow):
             pass
 
     def _quit_app(self) -> None:
+        self._force_quit = True
         self._perform_shutdown()
         QApplication.quit()
 
     def closeEvent(self, event):
+        if (
+            self._state.close_to_tray
+            and not self._force_quit
+            and not self._headless_capture
+            and self._tray.isVisible()
+        ):
+            event.ignore()
+            self._hide_to_tray()
+            return
         self._perform_shutdown()
         super().closeEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "_anim_timer"):
+            if self.isMinimized():
+                self._anim_timer.stop()
+            elif self.isVisible() and not self._shutting_down and not self._anim_timer.isActive():
+                self._anim_timer.start()
+            self._update_max_button_icon()
+
+    def hideEvent(self, event):
+        if hasattr(self, "_anim_timer"):
+            self._anim_timer.stop()
+        super().hideEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if hasattr(self, "_anim_timer") and not self._shutting_down and not self.isMinimized():
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        self._update_max_button_icon()
 
     # Drag & drop audio files
     def dragEnterEvent(self, event: QDragEnterEvent):
@@ -965,6 +1230,9 @@ class StudioWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "_track_lbl"):
             self._update_track_label()
+        if hasattr(self, "_save_timer") and not self._shutting_down:
+            self._sync_window_geometry_to_state()
+            self._save_timer.start()
 
     # ------------------------------------------------------------------
     # State Actions
@@ -1558,6 +1826,33 @@ class StudioWindow(QMainWindow):
         self._btn_play.setStyleSheet(chip_style(self.engine.is_playing, rad=18))
         self._btn_stop.setStyleSheet(chip_style(False, rad=17))
         self._btn_loop.setStyleSheet(chip_style(self._state.loop_track, rad=17))
+
+        win_btn_css = (
+            f"QPushButton {{ color: {STUDIO_TEXT_SECONDARY}; font-size: 12px; font-weight: 700; "
+            f"background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.11); border-radius: 8px; padding: 0px; }}"
+            f"QPushButton:hover {{ color: #FFFFFF; background: rgba(255,255,255,0.16); }}"
+        )
+        win_close_css = (
+            f"QPushButton {{ color: {STATUS_ERROR}; font-size: 11px; font-weight: 800; "
+            f"background: rgba(248,113,113,0.10); border: 1px solid rgba(248,113,113,0.28); border-radius: 8px; padding: 0px; }}"
+            f"QPushButton:hover {{ color: #FFFFFF; background: rgba(239,68,68,0.85); border-color: rgba(239,68,68,0.95); }}"
+        )
+        self._btn_win_min.setStyleSheet(win_btn_css)
+        self._btn_win_max.setStyleSheet(win_btn_css)
+        self._btn_win_resize.setStyleSheet(win_btn_css)
+        self._btn_win_close.setStyleSheet(win_close_css)
+
+        for b in (self._btn_size_compact, self._btn_size_std, self._btn_size_wide, self._btn_win_max_tab, self._btn_min_tab, self._btn_hide_tray_tab):
+            b.setStyleSheet(chip_style(False, rad=9))
+        self._btn_tray_close_opt.setText("Close to Tray: ON" if self._state.close_to_tray else "Close to Tray: OFF")
+        self._btn_tray_close_opt.setStyleSheet(chip_style(self._state.close_to_tray, rad=9))
+        self._btn_ontop_opt.setText("Always on Top: ON" if self._state.always_on_top else "Always on Top: OFF")
+        self._btn_ontop_opt.setStyleSheet(chip_style(self._state.always_on_top, rad=9))
+        self._btn_quit_tab.setStyleSheet(
+            "QPushButton { color: #FFFFFF; font-size: 11px; font-weight: 700; padding: 5px 12px; "
+            "background: rgba(239,68,68,0.75); border: 1px solid rgba(248,113,113,0.55); border-radius: 9px; }"
+            "QPushButton:hover { background: rgba(239,68,68,0.95); }"
+        )
 
         combo_css = f"""
             QComboBox {{ color: {STUDIO_TEXT_PRIMARY}; background: {STUDIO_SURFACE_ELEVATED};

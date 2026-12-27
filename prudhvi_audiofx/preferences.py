@@ -102,6 +102,11 @@ def load_state(path: Path | None = None) -> OmniFxState:
             auto_route_all_apps=_safe_bool(raw.get("auto_route_all_apps"), True),
             focus_mode=_safe_enum(AudioFocus, raw.get("focus_mode"), AudioFocus.FULL),
             live_ai_enabled=_safe_bool(raw.get("live_ai_enabled"), True),
+            close_to_tray=_safe_bool(raw.get("close_to_tray"), False),
+            always_on_top=_safe_bool(raw.get("always_on_top"), False),
+            window_width=raw.get("window_width", 1100),
+            window_height=raw.get("window_height", 760),
+            window_maximized=_safe_bool(raw.get("window_maximized"), False),
         ).sanitized()
     except Exception:
         return default_state()
@@ -134,6 +139,11 @@ def save_state(state: OmniFxState, path: Path | None = None) -> bool:
             "auto_route_all_apps": safe.auto_route_all_apps,
             "focus_mode": safe.focus_mode.name,
             "live_ai_enabled": safe.live_ai_enabled,
+            "close_to_tray": safe.close_to_tray,
+            "always_on_top": safe.always_on_top,
+            "window_width": safe.window_width,
+            "window_height": safe.window_height,
+            "window_maximized": safe.window_maximized,
         }
         data = json.dumps(payload, indent=2, allow_nan=False)
         fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")

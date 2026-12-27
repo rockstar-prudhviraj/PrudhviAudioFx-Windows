@@ -123,6 +123,11 @@ class OmniFxState:
     auto_route_all_apps: bool = True
     focus_mode: AudioFocus = AudioFocus.FULL
     live_ai_enabled: bool = True
+    close_to_tray: bool = False
+    always_on_top: bool = False
+    window_width: int = 1100
+    window_height: int = 760
+    window_maximized: bool = False
 
     def apply_preset(self, preset: OmniPreset) -> OmniFxState:
         return replace(
@@ -168,6 +173,11 @@ class OmniFxState:
             auto_route_all_apps=bool(self.auto_route_all_apps),
             focus_mode=focus_mode,
             live_ai_enabled=bool(self.live_ai_enabled),
+            close_to_tray=bool(self.close_to_tray),
+            always_on_top=bool(self.always_on_top),
+            window_width=int(clamp(self.window_width, 800, 3840, 1100)),
+            window_height=int(clamp(self.window_height, 560, 2160, 760)),
+            window_maximized=bool(self.window_maximized),
         )
 
 

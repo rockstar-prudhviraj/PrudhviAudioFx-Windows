@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import tempfile
 import threading
 import time
@@ -1304,6 +1305,16 @@ class AudioEngine(QObject):
                 out_frames = max(2, int(pcm.shape[0] / max(0.5, speed)))
                 out_path_obj = Path(out_path)
                 out_path_obj.parent.mkdir(parents=True, exist_ok=True)
+                needed_bytes = out_frames * 4 + 4 * 1024 * 1024
+                try:
+                    free_bytes = shutil.disk_usage(str(out_path_obj.parent)).free
+                    if free_bytes < needed_bytes:
+                        raise RuntimeError(
+                            f"Insufficient disk space for WAV export (need {needed_bytes / (1024 * 1024):.1f} MB, "
+                            f"{free_bytes / (1024 * 1024):.1f} MB available)."
+                        )
+                except OSError:
+                    pass
                 fd, tmp_name = tempfile.mkstemp(dir=str(out_path_obj.parent), suffix=".tmp.wav")
                 os.close(fd)
                 tmp_path = Path(tmp_name)
