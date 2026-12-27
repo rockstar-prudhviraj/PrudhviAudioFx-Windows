@@ -29,6 +29,7 @@ _CRASH_LOG_MAX_BYTES = 256 * 1024
 _CRASH_LOOP_WINDOW_SEC = 15.0
 _logger = logging.getLogger("PrudhviAudioFx")
 _crash_log_fh: TextIO | None = None
+_crash_log_lock = threading.Lock()
 _atexit_registered = False
 
 
@@ -49,13 +50,21 @@ def _emergency_restore_audio() -> None:
 
 def _write_crash_log(header: str, detail: str) -> None:
     try:
-        p = crash_log_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if p.exists() and p.stat().st_size > _CRASH_LOG_MAX_BYTES:
-            p.write_text("", encoding="utf-8")
-        ts = time.strftime("%Y-%m-%d %H:%M:%S")
-        with p.open("a", encoding="utf-8") as fh:
-            fh.write(f"\n=== [{ts}] {APP_NAME} v{APP_VERSION} | {header} ===\n{detail}\n")
+        with _crash_log_lock:
+            p = crash_log_path()
+            p.parent.mkdir(parents=True, exist_ok=True)
+            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+            entry = f"\n=== [{ts}] {APP_NAME} v{APP_VERSION} | {header} ===\n{detail}\n"
+            if p.exists() and (p.stat().st_size + len(entry)) > _CRASH_LOG_MAX_BYTES:
+                keep = _CRASH_LOG_MAX_BYTES // 2
+                with p.open("rb") as rf:
+                    size = rf.seek(0, 2)
+                    rf.seek(max(0, size - keep))
+                    tail = rf.read().decode("utf-8", errors="ignore")
+                p.write_text("[...truncated older entries...]\n" + tail + entry, encoding="utf-8")
+            else:
+                with p.open("a", encoding="utf-8") as fh:
+                    fh.write(entry)
     except Exception:
         pass
 

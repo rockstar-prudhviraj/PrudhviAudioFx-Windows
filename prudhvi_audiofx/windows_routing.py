@@ -328,6 +328,11 @@ def restore_default_output() -> Optional[str]:
                 _clear_journal()
                 return orig_name
             LOGGER.warning("Could not restore Windows default output '%s' (%s)", orig_name, orig_id)
+            virtual_id = str(data.get("virtual_id") or "")
+            cur_id = get_default_render_id() or ""
+            # Only keep journal if Windows is still stuck pointing at the virtual sink (so next startup retries).
+            if virtual_id and cur_id.lower() == virtual_id.lower():
+                return None
             _clear_journal()
             return None
         _clear_journal()

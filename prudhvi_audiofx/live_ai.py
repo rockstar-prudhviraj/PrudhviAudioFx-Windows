@@ -378,12 +378,6 @@ class LiveAiSeparator:
         if in_frames <= 0:
             return stereo_block, False, self.status_tag
 
-        self._in_resampler.configure(sample_rate, MODEL_SR)
-        if self._out_resampler.configure(MODEL_SR, sample_rate):
-            self._inst_pending = np.zeros((0, 2), dtype=np.float32)
-            self._voc_pending = np.zeros((0, 2), dtype=np.float32)
-
-        in_44k = self._in_resampler.process(stereo_block)
         # Estimate 44.1 kHz samples needed to produce in_frames output samples (no rounding drift; leftover kept in _*_pending)
         sr_ratio = float(MODEL_SR) / float(max(1, sample_rate))
         est_need_44k = max(1, int(math.ceil(in_frames * sr_ratio)))
@@ -395,6 +389,12 @@ class LiveAiSeparator:
         use_ai = False
 
         with self._lock:
+            self._in_resampler.configure(sample_rate, MODEL_SR)
+            if self._out_resampler.configure(MODEL_SR, sample_rate):
+                self._inst_pending = np.zeros((0, 2), dtype=np.float32)
+                self._voc_pending = np.zeros((0, 2), dtype=np.float32)
+            in_44k = self._in_resampler.process(stereo_block)
+
             self._silence_accum_sec = 0.0
             self._in_ring.push(in_44k)
             need_in = CHUNK_SIZE if self._in_history is None else HOP_FRAMES
@@ -568,8 +568,10 @@ class LiveAiSeparator:
                 t0 = time.perf_counter()
                 inst_2xN = self._run_model(mix_chunk.T, sess, input_name)
                 elapsed = time.perf_counter() - t0
+                if inst_2xN is None or inst_2xN.ndim != 2 or inst_2xN.shape[0] != 2 or inst_2xN.shape[1] < CHUNK_SIZE:
+                    raise RuntimeError(f"AI returned unexpected chunk shape: {getattr(inst_2xN, 'shape', None)}")
 
-                inst_chunk = inst_2xN.T.astype(np.float32, copy=False)
+                inst_chunk = inst_2xN[:, :CHUNK_SIZE].T.astype(np.float32, copy=False)
                 np.nan_to_num(inst_chunk, copy=False, nan=0.0, posinf=0.995, neginf=-0.995)
                 np.clip(inst_chunk, -1.0, 1.0, out=inst_chunk)
                 voc_chunk = np.clip(mix_chunk - inst_chunk, -1.0, 1.0).astype(np.float32, copy=False)
@@ -614,6 +616,7 @@ class LiveAiSeparator:
                 if self._consec_errors >= 3:
                     self._backoff_until = time.monotonic() + 15.0
                     self._consec_errors = 0
+                    self.reset(deactivate=False)
                     self._emit_status("ai_fallback", f"AI paused temporarily ({exc}) — STFT active")
                     self._stop_evt.wait(1.0)
                 else:

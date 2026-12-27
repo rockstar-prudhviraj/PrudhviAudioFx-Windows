@@ -460,6 +460,10 @@ class AudioEngine(QObject):
             if sr != TARGET_SAMPLE_RATE:
                 stereo = self._resample_linear(stereo, sr, TARGET_SAMPLE_RATE)
             self._set_loaded_pcm(path, stereo, TARGET_SAMPLE_RATE)
+        except MemoryError:
+            LOGGER.warning("Out of memory loading %s", path.name)
+            self.status_changed.emit(f"Low memory loading {path.name} — close other apps and retry", "error")
+            self.decode_progress.emit(0)
         except Exception as exc:
             LOGGER.warning("Audio load failed: %s", exc)
             self.status_changed.emit(f"Audio load failed: {exc}", "error")
@@ -561,6 +565,16 @@ class AudioEngine(QObject):
                     self._stem_cancel_evt = None
                 self.stems_ready.emit(True, "AI Stems Ready — switch Only Music / Only Instruments / Only Voice instantly!")
                 self.status_changed.emit("AI Stems Ready — true vocal & instrument removal active!", "live")
+            except MemoryError:
+                LOGGER.warning("Out of memory during AI stem separation")
+                with self._pcm_lock:
+                    if gen == self._stem_gen:
+                        self._stem_running = False
+                        self._stem_cancel_evt = None
+                if not cancel_evt.is_set() and not self._shutting_down:
+                    self.stems_progress.emit(0, "")
+                    self.stems_ready.emit(False, "Low memory for AI separation")
+                    self.status_changed.emit("Low memory — close other apps before AI separation", "error")
             except Exception as exc:
                 LOGGER.warning("AI stem separation failed: %s", exc)
                 with self._pcm_lock:
@@ -644,7 +658,6 @@ class AudioEngine(QObject):
             stop_evt = threading.Event()
             self._player_stop_evt = stop_evt
             self._player_running = True
-            self.playing_changed.emit(True)
             t = threading.Thread(
                 target=self._player_loop,
                 args=(gen, stop_evt),
@@ -653,6 +666,7 @@ class AudioEngine(QObject):
             )
             self._player_thread = t
             t.start()
+        self.playing_changed.emit(True)
 
     def pause(self) -> None:
         with self._lifecycle_lock:
@@ -901,12 +915,15 @@ class AudioEngine(QObject):
                         p.terminate()
                     except Exception:
                         pass
+            should_emit = False
             with self._lifecycle_lock:
                 if self._player_gen == gen:
                     self._player_running = False
                     self._player_thread = None
                     self._player_stop_evt = None
-                    self.playing_changed.emit(False)
+                    should_emit = True
+            if should_emit:
+                self.playing_changed.emit(False)
 
     # ------------------------------------------------------------------
     # Live System Audio Capture (WASAPI Loopback -> real-time DSP -> Output)
@@ -942,7 +959,6 @@ class AudioEngine(QObject):
             stop_evt = threading.Event()
             self._capture_stop_evt = stop_evt
             self._capture_running = True
-            self.capture_changed.emit(True)
             t = threading.Thread(
                 target=self._capture_loop,
                 args=(gen, stop_evt),
@@ -951,6 +967,7 @@ class AudioEngine(QObject):
             )
             self._capture_thread = t
             t.start()
+        self.capture_changed.emit(True)
 
     def stop_capture(self) -> None:
         with self._lifecycle_lock:
@@ -1083,7 +1100,8 @@ class AudioEngine(QObject):
         return lb_info, out_info
 
     def _capture_loop(self, gen: int, stop_evt: threading.Event) -> None:
-        retries_left = 2
+        retries_left = 4
+        retry_delays = (0.8, 1.5, 2.5, 3.5)
         routed_by_us = False
         try:
             while not stop_evt.is_set():
@@ -1202,7 +1220,12 @@ class AudioEngine(QObject):
 
                         read_frames = min(avail, BLOCK_FRAMES)
                         raw = in_stream.read(read_frames, exception_on_overflow=False)
-                        arr = np.frombuffer(raw, dtype=in_dtype)
+                        item_size = np.dtype(in_dtype).itemsize
+                        aligned_len = (len(raw) // item_size) * item_size
+                        if aligned_len <= 0:
+                            stop_evt.wait(0.004)
+                            continue
+                        arr = np.frombuffer(raw[:aligned_len], dtype=in_dtype)
                         frames = arr.size // in_ch
                         if frames <= 0:
                             stop_evt.wait(0.004)
@@ -1244,8 +1267,9 @@ class AudioEngine(QObject):
                         self.status_changed.emit(f"System Capture stopped: {exc}", "error")
                         return
                     retries_left -= 1
+                    delay_sec = retry_delays[min(len(retry_delays) - 1, max(0, (len(retry_delays) - 1) - retries_left))]
                     self.status_changed.emit("Audio device interrupted — reconnecting capture...", "warn")
-                    stop_evt.wait(0.8)
+                    stop_evt.wait(delay_sec)
                 finally:
                     if capture_dsp is not None:
                         capture_dsp.close()
@@ -1271,12 +1295,15 @@ class AudioEngine(QObject):
             self._finalize_capture_flag(gen)
 
     def _finalize_capture_flag(self, gen: int) -> None:
+        should_emit = False
         with self._lifecycle_lock:
             if self._capture_gen == gen:
                 self._capture_running = False
                 self._capture_thread = None
                 self._capture_stop_evt = None
-                self.capture_changed.emit(False)
+                should_emit = True
+        if should_emit:
+            self.capture_changed.emit(False)
 
     # ------------------------------------------------------------------
     # Atomic Offline WAV Export (zero-copy PCM reference + progress + guard)

@@ -4,12 +4,12 @@
 
 <p align="center">
   <a href="https://github.com/rockstar-prudhviraj/PrudhviAudioFx-Windows/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v1.3.0%20Signed%20Final-7C3AED?style=for-the-badge" alt="Latest Release v1.3.0 Signed Final" />
+    <img src="https://img.shields.io/badge/Release-v1.3.1%20Signed%20Final-7C3AED?style=for-the-badge" alt="Latest Release v1.3.1 Signed Final" />
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20(64--bit)-0284C7?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10/11" />
   <img src="https://img.shields.io/badge/AI%20Live-UVR--MDX--NET%20All%20Apps-DB2777?style=for-the-badge" alt="AI Live UVR-MDX-NET" />
   <img src="https://img.shields.io/badge/Signed-Authenticode%20SHA--256%20%2B%20RFC3161-2563EB?style=for-the-badge" alt="Authenticode Signed" />
-  <img src="https://img.shields.io/badge/Tests-33%2F33%20Passed-22C55E?style=for-the-badge" alt="33/33 Tests Passed" />
+  <img src="https://img.shields.io/badge/Tests-36%2F36%20Passed-22C55E?style=for-the-badge" alt="36/36 Tests Passed" />
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/rockstar-prudhviraj/PrudhviAudioFx-Windows/releases/download/v1.3.0/PrudhviAudioFx-Windows-v1.3.0.exe"><strong>⬇ Download PrudhviAudioFx-Windows-v1.3.0.exe (Signed, 92.44 MB)</strong></a>
+  <a href="https://github.com/rockstar-prudhviraj/PrudhviAudioFx-Windows/releases/download/v1.3.1/PrudhviAudioFx-Windows-v1.3.1.exe"><strong>⬇ Download PrudhviAudioFx-Windows-v1.3.1.exe (Signed, 92.44 MB)</strong></a>
   &nbsp;•&nbsp;
   <a href="#code-signing--verification">Verify Signature</a>
   &nbsp;•&nbsp;
@@ -60,12 +60,12 @@
 
 ## Code Signing & Verification
 
-Both `PrudhviAudioFx-Windows-v1.3.0.exe` and the bundled `native/prudhvi_dsp.dll` are **Authenticode-signed** using a 3072-bit RSA **SHA-256** code-signing certificate with a live **DigiCert RFC 3161 timestamp**.
+Both `PrudhviAudioFx-Windows-v1.3.1.exe` and the bundled `native/prudhvi_dsp.dll` are **Authenticode-signed** using a 3072-bit RSA **SHA-256** code-signing certificate with a live **DigiCert RFC 3161 timestamp**.
 
 | Field | Value |
 | --- | --- |
-| **EXE Size** | `96,930,984 bytes` (`92.44 MB`) |
-| **EXE SHA-256** | `73AB4B0A60267D2AFF5A1A19834B2035E5280D4D159259A70B57F597BC15EDA2` |
+| **EXE Size** | `96,931,472 bytes` (`92.44 MB`) |
+| **EXE SHA-256** | `7B38A78AEAED90D5E2F90A35276D70B8D61E9B3532FECFA18AAAB8EE89F4E4AB` |
 | **Signer Subject** | `CN=Prudhviraj (PrudhviAudioFx Self-Signed), O=Prudhviraj, C=IN` |
 | **Cert Thumbprint** | `7B7C9D92BF0B527CADCED367E9DC9B202E364E0F` |
 | **Valid Until** | `2029-12-26` |
@@ -78,7 +78,7 @@ Both `PrudhviAudioFx-Windows-v1.3.0.exe` and the bundled `native/prudhvi_dsp.dll
 
 ## Window & Tray Controls
 
-New in **v1.3.0** — complete window lifecycle controls designed for multi-month daily desktop use:
+Full window lifecycle controls designed for multi-month daily desktop use:
 
 - **In-App Header Controls:** Quick **`—` Minimize**, **`□ / ❐` Maximize / Restore**, **`⤢` Resize & Options menu**, and **`✕` Close** buttons right inside the app header, alongside the native Windows title bar for rock-solid border dragging, Aero Snap, and `Alt+Tab`.
 - **Resizable Down to `800×560`:** Fits cleanly on half-screen Windows Snap layouts and `1280×720` laptops without clipping controls.
@@ -91,7 +91,7 @@ New in **v1.3.0** — complete window lifecycle controls designed for multi-mont
 
 ## Live AI Stem Separation (All Apps)
 
-PrudhviAudioFx v1.3.0 combines **two engines** so **Only Music / Only Instruments / Only Voice** works cleanly everywhere:
+PrudhviAudioFx v1.3.1 combines **two engines** so **Only Music / Only Instruments / Only Voice** works cleanly everywhere:
 
 1. **`LiveAiSeparator` (Real Neural AI on ALL Live Apps)** — `prudhvi_audiofx/live_ai.py`
    - Runs **`UVR-MDX-NET-Inst_HQ_3.onnx`** via bundled `onnxruntime` CPU directly on live WASAPI loopback audio from **Spotify, YouTube, Chrome, VLC, Discord, games, and every other Windows app**.
@@ -112,6 +112,16 @@ PrudhviAudioFx v1.3.0 combines **two engines** so **Only Music / Only Instrument
 ## Anti-Crash & Long-Term Reliability
 
 Built specifically to run cleanly for **months** without leaks, crashes, or stuck Windows audio:
+
+### What Was Fixed in v1.3.1 (Long-Term Stability Audit)
+
+- **Thread-Safe Crash Log Tail Rotation (`app_entry.py`):** Added `_crash_log_lock` and bounded tail rotation (keeps the last `128 KB` instead of wiping the file) so multi-month logs remain bounded and race-free.
+- **Persistent Audio-Restore Journal (`windows_routing.py`):** `restore_default_output()` retains `restore_audio.json` if restoration fails and the default endpoint is still stuck on the virtual cable, so the next launch automatically retries restoring real speakers/headphones.
+- **Live AI Resampler Locking & Shape Guards (`live_ai.py`):** Moved resampler `configure()`/`process()` calls inside `self._lock` to eliminate concurrent races with `reset()`/`on_input_silence()`/`shutdown()`, validated `inst_2xN.shape` before indexing, and flushed stale buffers on 3-strike worker cooldown.
+- **Deadlock-Free Signal Emission, Buffer Alignment & Backoff (`audio_engine.py`):** Aligned captured byte counts to `itemsize` before `np.frombuffer`, added `MemoryError` guards in decode/stem paths, moved Qt `playing_changed` / `capture_changed` emissions outside `self._lifecycle_lock` to prevent `DirectConnection` deadlocks, and upgraded capture reconnects to 4 progressive backoff retries (`0.8s, 1.5s, 2.5s, 3.5s`).
+- **Native C Audit Clean (`native/prudhvi_dsp.c` & `native/prudhvi_route.c`):** Line-by-line review confirmed zero C memory leaks, proper `calloc` rollback, balanced COM `Release()` / `CoTaskMemFree` / `PropVariantClear` / `CoUninitialize`, and full NaN/denormal flushing.
+
+### Built-In Anti-Crash Protections
 
 - **Native Crash Capture (`faulthandler`):** Writes native C / DLL / ONNX / WASAPI fault tracebacks to bounded `%APPDATA%\PrudhviAudioFx\crash.log` (`256 KB` cap), even in PyInstaller `console=False` mode.
 - **Exception, Thread & Qt Guards:** Captures unhandled Python main/thread exceptions (`sys.excepthook`, `threading.excepthook`) and Qt messages (`qInstallMessageHandler`), displays a safe recovery dialog, and logs cleanly.
@@ -145,12 +155,11 @@ Built specifically to run cleanly for **months** without leaks, crashes, or stuc
 ## Verification
 
 - **Native C Compilation (`prudhvi_dsp.c` + `prudhvi_route.c`):** `gcc -O3 -shared -Wall -Wextra -Werror` — **0 warnings, 0 errors**.
-- **Unit, DSP, Live AI, Window Controls & Anti-Crash Suite:** `python -m unittest discover -s tests -v` — **`33 / 33` passed**.
+- **Unit, DSP, Live AI, Window Controls & Anti-Crash Suite:** `python -m unittest discover -s tests -v` — **`36 / 36` passed** (incl. concurrent Live AI reset/shape safety, stuck-virtual-sink journal retention, and crash log tail rotation).
 - **Real 48 kHz Multi-Chunk Live AI Streaming (`UVR-MDX-NET-Inst_HQ_3.onnx`):** `0` underruns, **`0`-sample drift**, `inst_corr = 0.9998`, `voc_bleed = 0.0005` (`-65.8 dB`), overlap `seam jump = 0.0085` (smoother than input `0.0093`), `RTF = 0.681`.
 - **Frozen-EXE `--self-test-ai` (real bundled `onnxruntime`):** `ok: true`, `infer_sec = 3.772s` (`RTF = 0.637`), `inst_corr = 0.99992`, `voc_corr = 0.99973`, `cross_bleed = 0.00167`.
 - **2048-pt STFT Live Fallback:** `Only Voice` (`side -36.5 dB`, `sub -38.3 dB`), `Only Instruments` (`center -41.9 dB`), `Only Music` (`center -26.9 dB`).
-- **Headless Window Controls & Idle Timer Test:** Verified header Minimize/Maximize/Resize/Close buttons, Compact/Standard/Wide presets, geometry bounds clamping, Always on Top & Close-to-Tray toggles, and `_anim_timer` pause/resume on hide/show.
-- **Signed Standalone EXE Smoke Test:** Verified `VERSIONINFO 1.3.0.0`, Authenticode SHA-256 + DigiCert RFC 3161 timestamp, live launch (`Responding=True`), graceful `CloseMainWindow()`, and `0` bytes written to `crash.log`.
+- **Signed Standalone EXE Smoke Test (v1.3.1):** Verified `VERSIONINFO 1.3.1.0`, Authenticode SHA-256 + DigiCert RFC 3161 timestamp, live launch (`RESPONDING=True`, `MARKER_ACTIVE=True`), graceful `CloseMainWindow()`, `REMAINING_PROCS=0`, `MARKER_AFTER=False`, `JOURNAL_AFTER=False`, and `0` bytes written to `crash.log`.
 
 ## Building & Signing from Source
 
@@ -165,7 +174,7 @@ pip install -r requirements.txt
 .\build_windows.ps1 -PfxPath C:\path\to\codesign.pfx
 ```
 
-Outputs signed `dist\PrudhviAudioFx-Windows-v1.3.0.exe`.
+Outputs signed `dist\PrudhviAudioFx-Windows-v1.3.1.exe`.
 
 ---
 

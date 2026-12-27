@@ -874,6 +874,106 @@ class TestAntiCrashWatchdog(unittest.TestCase):
             self.assertEqual(clamped.window_width, 800)
             self.assertEqual(clamped.window_height, 2160)
 
+    def test_live_ai_concurrent_reset_and_bad_shape_safety(self):
+        import threading
+        from prudhvi_audiofx.live_ai import LiveAiSeparator
+
+        # 1) Bad shape from AI must trigger clean fallback cooldown without crashing
+        bad = LiveAiSeparator(infer_fn=lambda _c: np.zeros((2, 16), dtype=np.float32))
+        try:
+            blk = np.full((16384, 2), 0.35, dtype=np.float32)
+            for _ in range(18):
+                out, _used, _tag = bad.process_block(blk, 48000, AudioFocus.VOICE_ONLY)
+                self.assertTrue(np.all(np.isfinite(out)))
+                time.sleep(0.02)
+        finally:
+            bad.shutdown()
+
+        # 2) Concurrent process_block + reset/on_input_silence must never race on resampler state
+        good = LiveAiSeparator(infer_fn=lambda c: c * 0.5)
+        errors = []
+        stop = threading.Event()
+
+        def producer():
+            blk = np.full((1024, 2), 0.25, dtype=np.float32)
+            try:
+                while not stop.is_set():
+                    out, _, _ = good.process_block(blk, 48000, AudioFocus.INSTRUMENTS_ONLY)
+                    if not np.all(np.isfinite(out)):
+                        errors.append("non-finite output")
+            except Exception as exc:
+                errors.append(repr(exc))
+
+        def resetter():
+            try:
+                for _ in range(60):
+                    good.reset(deactivate=False)
+                    good.on_input_silence(2.5)
+                    time.sleep(0.005)
+            except Exception as exc:
+                errors.append(repr(exc))
+
+        try:
+            t1 = threading.Thread(target=producer)
+            t2 = threading.Thread(target=resetter)
+            t1.start()
+            t2.start()
+            t2.join(timeout=5.0)
+            stop.set()
+            t1.join(timeout=5.0)
+            self.assertEqual(errors, [])
+        finally:
+            good.shutdown()
+
+    def test_windows_routing_retains_journal_when_stuck_on_virtual_sink(self):
+        from unittest.mock import patch
+        import prudhvi_audiofx.windows_routing as wr
+
+        with tempfile.TemporaryDirectory() as td:
+            jpath = Path(td) / "restore_audio.json"
+            jpath.write_text(
+                json.dumps({
+                    "original_id": "{orig-headset}",
+                    "original_name": "Headphones",
+                    "virtual_id": "{virt-cable}",
+                    "virtual_name": "CABLE Input",
+                }),
+                encoding="utf-8",
+            )
+            with (
+                patch.object(wr, "restore_journal_path", return_value=jpath),
+                patch.object(wr, "routing_available", return_value=True),
+                patch.object(wr, "set_default_render_id", return_value=False),
+                patch.object(wr, "find_render_id_by_name", return_value=None),
+                patch.object(wr, "get_default_render_id", return_value="{virt-cable}"),
+            ):
+                self.assertIsNone(wr.restore_default_output())
+                self.assertTrue(jpath.exists(), "Journal must remain while Windows is still stuck on virtual sink")
+
+            with (
+                patch.object(wr, "restore_journal_path", return_value=jpath),
+                patch.object(wr, "routing_available", return_value=True),
+                patch.object(wr, "set_default_render_id", return_value=False),
+                patch.object(wr, "find_render_id_by_name", return_value=None),
+                patch.object(wr, "get_default_render_id", return_value="{other-speakers}"),
+            ):
+                self.assertIsNone(wr.restore_default_output())
+                self.assertFalse(jpath.exists(), "Journal should clear once Windows is no longer on virtual sink")
+
+    def test_crash_log_rotation_preserves_bounded_tail(self):
+        import prudhvi_audiofx.app_entry as ae
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            logp = Path(td) / "crash.log"
+            logp.write_text("A" * (ae._CRASH_LOG_MAX_BYTES + 4096), encoding="utf-8")
+            with patch.object(ae, "crash_log_path", return_value=logp):
+                ae._write_crash_log("Test Header", "NEW_TAIL_MARKER")
+            self.assertLessEqual(logp.stat().st_size, ae._CRASH_LOG_MAX_BYTES)
+            text = logp.read_text(encoding="utf-8")
+            self.assertIn("NEW_TAIL_MARKER", text)
+            self.assertIn("truncated older entries", text)
+
 
 if __name__ == "__main__":
     unittest.main()
